@@ -30,6 +30,11 @@ First release, for Zig 0.17.1.
   `World.exitCode` reads the exit code, which is also recorded in the trace (a new
   `exit` event). Tasks, handles and memory of the process go with it when `main`
   returns.
+- Workload `http` (`zig build sim -- --workload http`): an HTTP/1.1 order service on
+  `std.http.Server` and `std.http.Client`, started with `spawnMain`, with idempotent
+  retries through partitions, swarm faults and clock skew, and a planted bug for
+  `--buggy`. It runs on the existing `Io` ops; it found two bugs in std 0.17.1's
+  `std.http.Client` (see `docs/log.md`).
 - Documented what escapes `init` (process exit, real threads, `std.debug.print`, the
   app's `std_options`) and that C code doing its own I/O is not simulated
   (`docs/main-entry.md`).

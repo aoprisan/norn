@@ -36,9 +36,10 @@ turns fault kinds off one at a time while the seed still fails the same way, and
 the fault kinds the failure needs in the replay command. In tests, `norn.run` reads `NORN_SEED`
 from the environment you pass it, so `NORN_SEED=0x... zig build test` replays a seed.
 
-> Status: M1-M6 are done: scheduler and virtual time, disk with crash and restart,
+> Status: 0.1.0. M1-M6 are done: scheduler and virtual time, disk with crash and restart,
 > TCP-like network with partitions, UDP, per-host clock skew, the runner with
-> shrinking, and the launch demo below. Tested on Linux x86_64 and aarch64 (under qemu, same digests);
+> shrinking, and the launch demo below. `World.spawnMain` runs an unchanged `main`, and
+> the `http` workload runs a `std.http` server and clients inside norn. Tested on Linux x86_64 and aarch64 (under qemu, same digests);
 > macOS builds but is untested at runtime. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
 
 ## Use it in your project
@@ -185,6 +186,11 @@ zig build demo -- --seeds 1000 --faults swarm  # passes, under random disk and n
 zig build demo -- --seeds 1000 --buggy         # leader serves reads locally: StaleRead, 4th seed
 zig build demo -- --seeds 1000 --bug no-fsync  # state never fsynced: nodes cannot restart
 ```
+
+`zig build sim -- --workload http` runs an HTTP/1.1 order service, written with
+`std.http.Server` and `std.http.Client` and started with `spawnMain`, through
+partitions; `--buggy` records an idempotency key after applying the order, and norn
+finds the double apply on the second seed.
 
 [docs/demo-run.md](docs/demo-run.md) is a recorded run, with the trace of the moment the
 stale read happens. [docs/blog-draft.md](docs/blog-draft.md) is the launch post draft.

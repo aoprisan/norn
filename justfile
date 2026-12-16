@@ -40,8 +40,10 @@ determinism-all n=seeds: check-zig
     zig build sim -- --self-test --seeds {{n}} --workload echo
     zig build sim -- --self-test --seeds {{n}} --workload kv
     zig build sim -- --self-test --seeds {{n}} --workload kv --faults swarm --clock-skew
+    zig build sim -- --self-test --seeds {{n}} --workload http
+    zig build sim -- --self-test --seeds {{n}} --workload http --faults swarm --clock-skew
 
-# run a simulation workload (bank, log, echo, kv) over many seeds
+# run a simulation workload (bank, log, echo, kv, http) over many seeds
 sim n=seeds workload="bank": check-zig
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload {{workload}}
 
@@ -53,8 +55,10 @@ find-bugs n=seeds: check-zig
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload echo --buggy --expect-failure --trace zig-out/find-bugs-echo.log
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload kv --bug stale-reads --expect-failure --trace zig-out/find-bugs-kv-stale-reads.log
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload kv --bug no-fsync --expect-failure --trace zig-out/find-bugs-kv-no-fsync.log
+    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload http --buggy --expect-failure --trace zig-out/find-bugs-http.log
     # under swarm faults: shrinks the failure, then the traced re-run checks the shrunk replay
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload log --buggy --faults swarm --clock-skew --expect-failure --trace zig-out/find-bugs-log-swarm.log
+    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload http --buggy --faults swarm --clock-skew --expect-failure --trace zig-out/find-bugs-http-swarm.log
 
 # macOS: compile everything, tests included, for both archs (cannot run them here)
 cross: check-zig
@@ -95,7 +99,7 @@ docs: check-zig
     zig build docs
 
 # everything CI runs
-ci: fmt-check test-all (determinism-all "200") (sim "200" "bank") (sim "200" "log") (sim "200" "echo") (sim "200" "kv") (find-bugs "200") cross (swarm "200" "log") (swarm "200" "echo") (swarm "200" "kv")
+ci: fmt-check test-all (determinism-all "200") (sim "200" "bank") (sim "200" "log") (sim "200" "echo") (sim "200" "kv") (sim "200" "http") (find-bugs "200") cross (swarm "200" "log") (swarm "200" "echo") (swarm "200" "kv") (swarm "200" "http")
 
 clean:
     rm -rf .zig-cache zig-out trace-*.log

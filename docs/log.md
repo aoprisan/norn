@@ -444,3 +444,42 @@ not reproduce with 0.17.1 (standalone program, and norn's suite in ReleaseFast w
 clobber put back). The aarch64 `lr` and `x18` bugs do reproduce against std's own
 switch, and each alone crashes it. `docs/fibers.md` and `src/fiber.zig` are updated.
 The entries above are left as written.
+
+## 2026-12-16: 0.1.0, ready for bifrost
+
+What: norn as a package (build.zig.zon 0.1.0, CHANGELOG, README section checked from a
+separate consumer project, both with a `.path` dependency and with `zig fetch --save`);
+`World.spawnMain` / `restartMain` / `exitCode` as public API; workload `http`; the C-code
+limit documented.
+
+- `spawnMain` gives processes to hosts. A task belongs to the process of the task that
+  created it, a handle to the process of the task that opened it. When `main` returns,
+  norn kills the process's other tasks, closes its handles (peers see streams end,
+  listeners refuse), frees its memory through a tracking allocator, and records an
+  `exit` event (new trace kind, appended, so every old digest is unchanged).
+- The `http` workload needed no new `Io` op: `std.http` server and client run on what
+  M1-M3 built. It did find two bugs in std 0.17.1's `std.http.Client`:
+  1. When sending a request fails, `Request.deinit` sees the reader still `.ready` and
+     returns the dead connection to the pool. Every later request reuses it and fails
+     at once: a client stuck forever after one reset. Shrinking kept two fault kinds
+     (`net_reset`, `net_split`): the first failure in the repository that needs faults.
+  2. In `fetch` with a `response_writer`, a read error inside a content-length body
+     (reset, or a cancel from a timeout) leaves `bodyErr()` null, and `fetch` unwraps
+     it: a panic. Seed 852 of 1000 under swarm.
+  The workload works around both (request API instead of `fetch`, and the connection
+  marked `closing` on any error); a control run without the workaround is stuck again.
+
+What was hard: the second bug showed up in ReleaseSafe as a null unwrap on a different
+line of `fetch` (`req.connection.?`), which looked like memory corruption in norn. The
+Debug build's error return trace pointed at the real line.
+
+Open questions (for the owner):
+
+26. Report the two `std.http.Client` bugs upstream, with the seeds and a standalone
+    reproduction?
+27. `spawnMain` frees a process's leaked memory silently. Report leaks per process
+    (like `DebugAllocator`), as a warning or as a failure?
+28. A crash in a host whose `main` holds state outside the process (a global "database",
+    like the workload's oracle) is fine; but an `Io.Mutex` living outside the process and
+    held by a killed task stays locked. Document, or detect?
+

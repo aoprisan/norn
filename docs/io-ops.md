@@ -319,3 +319,34 @@ or ptrace, both of which are out of scope for now. Cheap detection that is worth
 - Later: an optional seccomp filter in the `sim` runner that kills the process on
   syscalls norn itself does not need (`clone` for threads, sockets, `getrandom`, ...).
   This would turn "forbidden" into "loud". Open question for later.
+
+## What an HTTP server touches (0.1.0)
+
+The `http` workload (`src/sim/http.zig`) runs an HTTP/1.1 server and its clients as
+unchanged `main` functions: `std.Io.net` listen and accept, `std.http.Server` with
+keep-alive over the stream reader and writer, a task per connection (`io.concurrent`), a
+worker on an `Io.Queue` with an `Io.Mutex` and `Io.Event`, and `std.http.Client` with a
+timeout built from `Io.Select`. Every op on that path was already simulated:
+`netListenIp`, `netAccept`, `netLookup`, `netConnectIp`, `netClose`, `operate`
+(`net_read`, `net_write`), `concurrent`, `groupConcurrent`, `groupCancel`, `cancel`,
+`await`, `futexWait`/`futexWake`, `sleep`, `now`, `random`. **No op was added.**
+
+An HTTP server can still reach these, which are not simulated:
+
+| op | plan | when a server would hit it |
+|---|---|---|
+| `netListenUnix`, `netConnectUnix` | later | listening on a unix socket behind a reverse proxy; `std.http.Client.connectUnix` |
+| `dirRealPath`, `dirRealPathFile`, `fileRealPath` | later | a static file handler that resolves paths to block `..` escapes |
+| `processExecutablePath`, `processExecutableOpen` | later / unsupported | finding assets next to the executable |
+| `fileMemoryMap*` | later | serving files through mmap (std's `File.Reader` does not) |
+| `dirSymLink`, `dirReadLink` | later | following symlinks in a static root |
+| `dirSet*`, `fileSet*` (owner, permissions, timestamps) | later | uploads that set metadata |
+| `processSpawn`, `childWait`, `childKill` | unsupported | CGI-style handlers, running a subprocess per request |
+| `operate` with control data, `net_receive` oob/trunc | unsupported | fd passing (socket activation, zero-downtime restarts) |
+
+Also not simulated, though not missing ops: `netLookup` resolves IPv4 world host names
+only (IPv6 gives `UnknownHostName`), and HTTPS through `std.http.Client` rescans the
+CA bundle from `/etc/ssl/...` on the host's simulated disk. That disk starts empty, so
+the bundle is empty and certificate verification fails, unless the scenario writes a
+bundle there first. (Not tried: no workload uses TLS yet.)
+
