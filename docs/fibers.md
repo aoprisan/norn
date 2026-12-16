@@ -35,14 +35,22 @@ trampoline and stack setup (~100 lines per arch in total).
   (60 MiB in Uring and Dispatch, 4 MiB in Kqueue).
 - Only `fiber.zig` can be used standalone, by supplying our own stacks and trampolines.
 
-**Verified bug in 0.17.1:** using `std.Io.fiber.contextSwitch` from a standalone program
-**segfaults in ReleaseFast on x86_64** (Debug and ReleaseSafe work). The asm lists `rsi`
+**Recorded in M0, not reproduced since:** using `std.Io.fiber.contextSwitch` from a
+standalone program was seen to segfault in ReleaseFast on x86_64. The asm lists `rsi`
 both as the tied input/output operand (`fiber.zig:255-256`) and as a clobber
-(`fiber.zig:262`); LLVM then drops the instruction that loads the `Switch` pointer into
-`rsi`. Removing `.rsi = true` from the clobber list (and `.x1 = true` in the two aarch64
-variants, same pattern) fixes it: the ping-pong test passes in Debug, ReleaseSafe and
-ReleaseFast. aarch64 ReleaseFast happened to generate correct code, but the clobber list
-has the same problem there. Whether the Uring backend itself is affected was not checked.
+(`fiber.zig:262`), and LLVM was taken to drop the load of the `Switch` pointer into
+`rsi`. norn removes `.rsi = true` (and `.x1 = true` on aarch64, same pattern), which is
+harmless either way.
+
+On 2026-12-16 (M6) this did **not** reproduce with Zig 0.17.1 on x86_64:
+- a standalone ping-pong over std's own switch prints the right output in Debug,
+  ReleaseSafe and ReleaseFast;
+- norn's fiber test and its whole suite pass in ReleaseFast with `.rsi = true` put back.
+
+The survey was first done on 0.16.0, then redone on 0.17.1, and the log does not say
+which version showed the crash. Treat it as unconfirmed: the tied-operand-plus-clobber
+pattern is contradictory, but there is no failing program for it. The aarch64 bugs
+below do reproduce against std.
 
 ### 3. zio's coroutine core (`lalinsky/zio`)
 
@@ -93,6 +101,9 @@ too.
   register out of the fiber into the scheduler's frame and segfaulted. Then the crash
   handler deadlocked, which looked like a hang. The trampoline now zeroes `x30`, the
   aarch64 counterpart of the null return address on x86_64.
+- Against std as shipped, a standalone ping-pong crashes on aarch64-linux in ReleaseSafe
+  and ReleaseFast. It still crashes with `.lr` alone or with `.x18` alone, and works with
+  both, so each bug is enough to crash it.
 - With the fixes, the 66 tests pass on aarch64-linux in all three modes, and the
   runner's digests match x86_64 bit for bit (bank, log under swarm, echo, kv: 200 seeds
   each).
@@ -129,11 +140,11 @@ fn initContext(stack: []align(16) u8) Context {
 | x86_64 / aarch64 Linux | yes | yes | yes |
 | macOS | same asm | same asm | yes |
 | Windows | no (needs TIB) | no | yes |
-| ReleaseFast | correct (fixed clobbers) | **segfaults on x86_64 today** | correct |
+| ReleaseFast | correct (fixed clobbers) | **crashes on aarch64-linux** (`lr`, `x18`; below); x86_64 fine | correct |
 | Guard pages | ~20 lines (mmap + mprotect), std handler reports overflow | none | yes, plus stack growth |
 | Stack traces on fibers | yes, with a null top slot | same | yes (sentinel frame) |
 | Extra global state | none | none | thread-local, SIGSEGV handler |
-| Dependency risk | none; asm syntax may change between Zig releases | std-internal API, changed in each release so far, has the bug | external, single maintainer |
+| Dependency risk | none; asm syntax may change between Zig releases | std-internal API, changed in each release so far, has the aarch64 bugs | external, single maintainer |
 | Size | ~100 lines per arch | 0 | whole zio package |
 
 ## Recommendation
@@ -150,9 +161,9 @@ clobber fix**, behind a tiny internal interface (`Fiber.init(stack, entry)`,
   `Config.stack_size` (default 256 KiB), pooled and reused. Stack memory addresses do
   not feed into scheduling, so they cannot affect determinism.
 - Arches: x86_64 and aarch64 in M1 (riscv64 is a copy away). CI runs Debug, ReleaseSafe
-  and ReleaseFast, since the std bug only shows up in ReleaseFast.
+  and ReleaseFast, since clobber bugs only show up in optimized builds.
 - zio stays the fallback if Windows support is ever wanted; the internal interface keeps
   that swap cheap.
 
-Possible follow-up: report the `rsi`/`x1` clobber bug and the aarch64 `lr`/`x18` gaps
-upstream (not done; reporting it is the owner's call).
+Possible follow-up: report the aarch64 `lr`/`x18` gaps upstream; the `rsi`/`x1` pattern
+only as a cleanup, since it no longer reproduces (the owner files it; a draft exists).

@@ -438,3 +438,9 @@ Open questions (for the owner), adding to the list:
     crashed.
 25. Report the aarch64 `lr`/`x18` clobber gaps in std 0.17.1 upstream, with the
     `rsi`/`x1` one from M1?
+
+Correction (same day): writing the upstream draft, the x86_64 `rsi` crash from M0/M1 did
+not reproduce with 0.17.1 (standalone program, and norn's suite in ReleaseFast with the
+clobber put back). The aarch64 `lr` and `x18` bugs do reproduce against std's own
+switch, and each alone crashes it. `docs/fibers.md` and `src/fiber.zig` are updated.
+The entries above are left as written.

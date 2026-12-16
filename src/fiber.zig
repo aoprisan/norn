@@ -1,11 +1,13 @@
 //! Stackful fibers: context switch, stacks and entry setup.
 //!
 //! The context switch is vendored from Zig 0.17.1 `lib/std/Io/fiber.zig` (MIT, Copyright (c)
-//! Zig contributors), x86_64 and aarch64 only. One change: the register that carries the
-//! `Switch` pointer (`rsi` / `x1`) is a tied input/output operand and std also lists it as a
-//! clobber. With that, LLVM in ReleaseFast drops the instruction that loads the pointer and
-//! the switch segfaults. It is removed from the clobber lists here. On every Zig upgrade,
-//! diff this against std's copy. See docs/fibers.md.
+//! Zig contributors), x86_64 and aarch64 only. Changes from std's clobber lists:
+//! - `rsi` / `x1` carry the `Switch` pointer as a tied input/output operand, and std also
+//!   lists them as clobbers. A ReleaseFast crash was once blamed on this; it no longer
+//!   reproduces, but the contradiction stays removed.
+//! - aarch64: `lr` is added (LLVM ignores `x30`), and `x18` outside Darwin and Windows.
+//!   Both crash std's own switch on aarch64-linux.
+//! On every Zig upgrade, diff this against std's copy. See docs/fibers.md.
 
 const std = @import("std");
 const builtin = @import("builtin");
