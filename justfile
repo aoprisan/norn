@@ -38,8 +38,9 @@ determinism-all n=seeds: check-zig
     zig build sim -- --self-test --seeds {{n}} --workload bank
     zig build sim -- --self-test --seeds {{n}} --workload log
     zig build sim -- --self-test --seeds {{n}} --workload echo
+    zig build sim -- --self-test --seeds {{n}} --workload kv
 
-# run a simulation workload (bank, log, echo) over many seeds
+# run a simulation workload (bank, log, echo, kv) over many seeds
 sim n=seeds workload="bank": check-zig
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload {{workload}}
 
@@ -49,6 +50,8 @@ find-bugs n=seeds: check-zig
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload bank --buggy --expect-failure --trace zig-out/find-bugs-bank.log
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload log --buggy --expect-failure --trace zig-out/find-bugs-log.log
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload echo --buggy --expect-failure --trace zig-out/find-bugs-echo.log
+    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload kv --bug stale-reads --expect-failure --trace zig-out/find-bugs-kv-stale-reads.log
+    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload kv --bug no-fsync --expect-failure --trace zig-out/find-bugs-kv-no-fsync.log
 
 # swarm mode: random fault mix per seed
 swarm n=seeds workload="log": check-zig
@@ -58,21 +61,26 @@ swarm n=seeds workload="log": check-zig
 replay seed workload="bank" *flags: check-zig
     zig build sim -- --workload {{workload}} --seed {{seed}} {{flags}} --trace trace-{{seed}}.log
 
-# launch demo (replicated KV store)
-demo n=seeds: check-zig
-    zig build demo -Doptimize=ReleaseSafe -- --seeds {{n}} --faults swarm
+# launch demo: the Raft key-value store in examples/kv under swarm faults
+# (add flags: `just demo 1000 --buggy`, `--bug no-fsync`, `--seed X --trace t.log`)
+demo n=seeds *flags: check-zig
+    zig build demo -Doptimize=ReleaseSafe -- --seeds {{n}} --faults swarm {{flags}}
+
+# the same key-value store, for real: `just kv serve 0`, `just kv put 3 42`, `just kv get 3`
+kv *args: check-zig
+    zig build kv -- {{args}}
 
 fmt:
-    zig fmt src build.zig
+    zig fmt src examples build.zig
 
 fmt-check:
-    zig fmt --check src build.zig
+    zig fmt --check src examples build.zig
 
 docs: check-zig
     zig build docs
 
 # everything CI runs
-ci: fmt-check test-all (determinism-all "200") (sim "200" "bank") (sim "200" "log") (sim "200" "echo") (find-bugs "200") (swarm "200" "log") (swarm "200" "echo")
+ci: fmt-check test-all (determinism-all "200") (sim "200" "bank") (sim "200" "log") (sim "200" "echo") (sim "200" "kv") (find-bugs "200") (swarm "200" "log") (swarm "200" "echo") (swarm "200" "kv")
 
 clean:
     rm -rf .zig-cache zig-out trace-*.log

@@ -274,7 +274,7 @@ Keep the smallest config that still fails. Print it next to the seed.
 | M2 | Disk model + crash/restart                                      | Demo: a naive "write then rename" log loses data under crash, norn finds it | done (2026-12-16): `zig build sim -- --workload log --buggy` fails on the first seed with `AckedRecordLost`; the correct version passes 1000 seeds, with and without swarm faults |
 | M3 | Net model (TCP-like streams) + partitions                       | Demo: echo server + client, faults injected, replay works | done (2026-12-16): `zig build sim -- --workload echo` runs clients through a partition and a server crash on every seed (1000 pass, also with swarm faults); `--buggy` fails on the first seed and the printed `--seed` command replays it |
 | M4 | Runner: many seeds, swarm, report, replay command, `--trace`    | `zig build sim -- --seeds N` and `--seed X` | done (2026-12-16): both work for every workload, plus `NORN_SEED`, `--random`, `--keep-going`, `--trace PATH` (full decoded trace, re-run of the first failure checked against its hash); `norn.run` honours `NORN_SEED` |
-| M5 | Launch demo: small replicated KV store with a real bug found by norn | Blog post draft + recorded run | |
+| M5 | Launch demo: small replicated KV store with a real bug found by norn | Blog post draft + recorded run | done (2026-12-16): `examples/kv` (Raft, runs for real too); `zig build demo -- --buggy` finds the stale-read bug (leader serves reads locally, as etcd and Consul did in 2014) on the 4th seed; correct version passes 1000 seeds with and without swarm faults; `docs/blog-draft.md`, `docs/demo-run.md` |
 | M6 | Shrinking, macOS, UDP, per-host clock skew                      | After launch | |
 
 ## 5. Open questions

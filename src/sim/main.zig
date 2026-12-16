@@ -5,6 +5,8 @@
 //!   log    (M2) a file replaced by write + rename, crashed and restarted  src/sim/log.zig
 //!   echo   (M3) clients stream records to a server through a partition   src/sim/echo.zig
 //!               and a server crash
+//!   kv     (M5) a Raft-replicated key-value store (examples/kv) under a   src/sim/kvstore.zig
+//!               nemesis; every read checked for linearizability
 //!
 //! Seeds:
 //!   --seeds N            run N seeds (default 100), from the default first seed
@@ -13,6 +15,7 @@
 //! Faults and checks:
 //!   --faults none|swarm  swarm: each seed draws its own disk and network fault mix
 //!   --buggy              the workload's known bug, to see it found and replayed
+//!   --bug NAME           one of the workload's bugs by name, where it has several (kv)
 //!   --self-test          run every seed twice; trace hashes must match
 //!   --expect-failure     succeed only if some seed fails (CI: the --buggy bug is found)
 //! Output:
@@ -31,8 +34,9 @@ const norn = @import("norn");
 const bank = @import("bank.zig");
 const log = @import("log.zig");
 const echo = @import("echo.zig");
+const kvstore = @import("kvstore.zig");
 
-const Workload = enum { bank, log, echo };
+pub const Workload = enum { bank, log, echo, kv };
 
 const Options = struct {
     workload: Workload = .bank,
@@ -42,6 +46,7 @@ const Options = struct {
     self_test: bool = false,
     faults: norn.Faults = .none,
     buggy: bool = false,
+    bug: ?[]const u8 = null,
     expect_failure: bool = false,
     trace_path: ?[]const u8 = null,
     keep_going: bool = false,
@@ -49,8 +54,8 @@ const Options = struct {
 };
 
 const usage_text =
-    \\usage: norn-sim [--workload bank|log|echo] [--seeds N] [--random] [--seed X]
-    \\                [--faults none|swarm] [--buggy] [--self-test] [--expect-failure]
+    \\usage: norn-sim [--workload bank|log|echo|kv] [--seeds N] [--random] [--seed X]
+    \\                [--faults none|swarm] [--buggy] [--bug NAME] [--self-test] [--expect-failure]
     \\                [--trace PATH] [--keep-going] [--verbose]
     \\NORN_SEED=X in the environment is the same as --seed X.
     \\
@@ -62,6 +67,7 @@ const Flag = enum {
     @"--random",
     @"--self-test",
     @"--buggy",
+    @"--bug",
     @"--expect-failure",
     @"--workload",
     @"--faults",
@@ -70,8 +76,8 @@ const Flag = enum {
     @"--verbose",
 };
 
-fn parseArgs(args: []const []const u8, env_seed: ?[]const u8, out: *Io.Writer) !Options {
-    var o: Options = .{};
+fn parseArgs(args: []const []const u8, env_seed: ?[]const u8, default: Workload, out: *Io.Writer) !Options {
+    var o: Options = .{ .workload = default };
     if (env_seed) |text| {
         o.seeds = .{ .first = parseSeed(text) orelse {
             try out.print("NORN_SEED is not a seed: {s}\n", .{text});
@@ -89,7 +95,7 @@ fn parseArgs(args: []const []const u8, env_seed: ?[]const u8, out: *Io.Writer) !
             .@"--expect-failure" => o.expect_failure = true,
             .@"--keep-going" => o.keep_going = true,
             .@"--verbose" => o.verbose = true,
-            .@"--seeds", .@"--seed", .@"--workload", .@"--faults", .@"--trace" => {
+            .@"--seeds", .@"--seed", .@"--workload", .@"--faults", .@"--trace", .@"--bug" => {
                 i += 1;
                 if (i >= args.len) return usage(out);
                 const v = args[i];
@@ -102,6 +108,7 @@ fn parseArgs(args: []const []const u8, env_seed: ?[]const u8, out: *Io.Writer) !
                     .@"--workload" => o.workload = std.meta.stringToEnum(Workload, v) orelse return usage(out),
                     .@"--faults" => o.faults = std.meta.stringToEnum(norn.Faults, v) orelse return usage(out),
                     .@"--trace" => o.trace_path = v,
+                    .@"--bug" => o.bug = v,
                     else => unreachable,
                 }
             },
@@ -125,13 +132,19 @@ fn usage(out: *Io.Writer) error{ Usage, WriteFailed } {
 }
 
 pub fn main(init: std.process.Init) !u8 {
+    return mainWith(init, .bank);
+}
+
+/// `zig build demo` is this runner with the kv workload as the default.
+pub fn mainWith(init: std.process.Init, default: Workload) !u8 {
     var out_buf: [4096]u8 = undefined;
-    var fw = Io.File.stdout().writer(init.io, &out_buf);
+    // Streaming: positional writes would overwrite earlier output when stdout is a file.
+    var fw = Io.File.stdout().writerStreaming(init.io, &out_buf);
     const out = &fw.interface;
     defer out.flush() catch {};
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    var opts = parseArgs(args, init.environ_map.get("NORN_SEED"), out) catch |err| switch (err) {
+    var opts = parseArgs(args, init.environ_map.get("NORN_SEED"), default, out) catch |err| switch (err) {
         error.Usage => return 2,
         else => |e| return e,
     };
@@ -159,6 +172,7 @@ fn WorkloadOf(comptime wl: Workload) type {
         .bank => bank,
         .log => log,
         .echo => echo,
+        .kv => kvstore,
     };
 }
 
@@ -193,13 +207,11 @@ const Runner = struct {
     }
 
     fn replayCommand(r: Runner, comptime wl: Workload, seed: u64) !void {
-        try r.out.print("replay: zig build sim -- --workload {t} --seed 0x{x:0>16}{s}{s} --trace trace-0x{x:0>16}.log\n", .{
-            wl,
-            seed,
-            if (r.opts.faults == .swarm) " --faults swarm" else "",
-            if (r.opts.buggy) " --buggy" else "",
-            seed,
-        });
+        try r.out.print("replay: zig build sim -- --workload {t} --seed 0x{x:0>16}", .{ wl, seed });
+        if (r.opts.faults == .swarm) try r.out.writeAll(" --faults swarm");
+        if (r.opts.buggy) try r.out.writeAll(" --buggy");
+        if (r.opts.bug) |b| try r.out.print(" --bug {s}", .{b});
+        try r.out.print(" --trace trace-0x{x:0>16}.log\n", .{seed});
     }
 
     /// Runs `seed` with the full trace going to the file at `path`.
@@ -232,6 +244,18 @@ const Runner = struct {
     fn runSeeds(r: Runner, comptime wl: Workload) !u8 {
         const W = WorkloadOf(wl);
         W.buggy = r.opts.buggy;
+        if (r.opts.bug) |name| {
+            if (!@hasDecl(W, "Bug")) {
+                try r.out.print("--bug: workload {t} has one bug; use --buggy\n", .{wl});
+                return 2;
+            }
+            W.bug = std.meta.stringToEnum(W.Bug, name) orelse {
+                try r.out.print("--bug: workload {t} has no bug named {s}; it has:", .{ wl, name });
+                inline for (@typeInfo(W.Bug).@"enum".field_names[1..]) |n| try r.out.print(" {s}", .{n});
+                try r.out.writeByte('\n');
+                return 2;
+            };
+        }
         const out = r.out;
         const opts = r.opts;
 

@@ -33,9 +33,9 @@ The runner takes `--seeds N` (or `--random` for a fresh first seed), `--seed X` 
 `--trace PATH`; `norn-sim --help` lists them. In tests, `norn.run` reads `NORN_SEED`
 from the environment you pass it, so `NORN_SEED=0x... zig build test` replays a seed.
 
-> Status: M1 (scheduler, virtual time), M2 (disk, crash and restart), M3 (TCP-like
-> network, partitions) and M4 (runner: seeds, report, replay, `--trace`) are done; the
-> launch demo (M5) is next. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
+> Status: M1-M5 are done: scheduler and virtual time, disk with crash and restart,
+> TCP-like network with partitions, the runner, and the launch demo below. Next (M6):
+> shrinking, macOS, UDP, clock skew. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
 
 ## Why
 
@@ -71,6 +71,23 @@ test "kv server survives partitions" {
     }.scenario);
 }
 ```
+
+## Demo: a Raft key-value store
+
+[`examples/kv/kv.zig`](examples/kv/kv.zig) is a small replicated key-value store (Raft,
+about 800 lines, imports only `std`). `zig build kv -- serve 0` runs it for real.
+`zig build demo` runs it in norn: three nodes, three clients, a nemesis that cuts nodes
+off and crashes them, and a check of every read.
+
+```
+zig build demo -- --seeds 1000                 # passes
+zig build demo -- --seeds 1000 --faults swarm  # passes, under random disk and network faults
+zig build demo -- --seeds 1000 --buggy         # leader serves reads locally: StaleRead, 4th seed
+zig build demo -- --seeds 1000 --bug no-fsync  # state never fsynced: nodes cannot restart
+```
+
+[docs/demo-run.md](docs/demo-run.md) is a recorded run, with the trace of the moment the
+stale read happens. [docs/blog-draft.md](docs/blog-draft.md) is the launch post draft.
 
 ## Non-goals
 

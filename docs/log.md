@@ -290,3 +290,74 @@ Open questions (for the owner), adding to the list:
     before M5?
 17. Should local runs default to `--random` (new seeds every time, printed), with CI
     keeping fixed seeds? Today both start from the same default seed.
+
+## 2026-12-16: M5, launch demo: a Raft key-value store
+
+What:
+
+- `examples/kv/kv.zig`: a replicated key-value store, about 800 lines, importing only
+  `std`.
+  - Raft: randomized elections, log replication with the consistency check, and commit
+    by majority for current-term entries.
+  - Durable state: write, fsync, rename, fsync the directory, plus a CRC32. Reads that
+    fail the checksum are retried, and state read back is fsynced again before use.
+  - Duplicate detection per client and sequence number.
+  - All of a node's tasks sit in one `Io.Group`, so stopping a node stops them all.
+  - `examples/kv/main.zig` runs the same code for real: `zig build kv -- serve 0..2`,
+    `put`, `get`. Recorded on localhost, including failover after killing a node.
+- `src/sim/kvstore.zig`, workload `kv`, which is the default of `zig build demo`.
+  - Three nodes, two writer clients and one reader client.
+  - A seeded nemesis isolates or crashes one node at a time for 15s, then heals.
+  - Every read is checked against single-writer register bounds (`StaleRead`,
+    `ReadOfUnwrittenValue`). Then liveness (`ClientsStuck`) and a final read of every
+    key (`LostWrite`).
+  - Each node incarnation gets its own arena, because a crash does not run `defer`s.
+  - The host task restarts a node that stops on a disk error, like a service manager.
+- The bugs, chosen with `--bug NAME` (a new runner flag; `--buggy` means
+  `stale-reads`):
+  - `stale-reads`: the leader answers reads locally, as etcd and Consul did in 2014.
+    Found on the 4th seed; 25 of 200 seeds fail.
+  - `no-fsync`: 57 of 200 seeds fail. Torn state files make nodes refuse to start, so
+    the cluster loses its majority.
+- The correct store passes 1000 seeds (each run twice, hashes equal), and 1000 seeds
+  with swarm faults. The replay of the stale-read seed has the same trace hash in Debug,
+  ReleaseSafe and ReleaseFast.
+- `docs/blog-draft.md` (the launch post draft, with TODOs for links) and
+  `docs/demo-run.md` (the recorded run: commands, outputs, a trace excerpt).
+- CI runs the kv workload in `determinism-all`, `sim`, `find-bugs` (both bugs, traced)
+  and `swarm`. `zig fmt` now covers `examples/`.
+
+What was hard:
+
+- norn found a real bug in the store before the planted ones mattered: a swallowed
+  cancelation.
+  - `Io.Writer` reports a cancel during a socket write as `error.WriteFailed`. The
+    sender closed its connection and went back to waiting on its queue.
+  - A cancelation is delivered once, so the task waited forever, and so did
+    `group.cancel` in the node that was stopping after a disk error.
+  - It showed up on 1 seed in 200 under swarm faults. The report pointed straight at
+    it: the node's root task was "waiting: group" and one member was "waiting: futex"
+    after a `net close`.
+- Fidelity gap, found by running the store for real: 0.17.1's `Io.Threaded` panics with
+  "TODO implement netConnectIpPosix with timeout". norn simulated connect timeouts that
+  the real `Io` does not support yet. The store now connects without a timeout.
+- Under swarm, the store must survive everything except real bugs.
+  - Bit flips needed the checksum and a retried read.
+  - A failed directory fsync after a rename needed "fsync what you recovered".
+    Otherwise a node could act on a rename that a later crash takes back.
+  - A node stopped by `NoSpaceLeft` needed the supervisor loop.
+- The runner wrote stdout with `File.writer`, which uses positional writes. Redirected
+  to a file, the output of one command overwrote the next. Now `writerStreaming`. This
+  was found while recording the demo.
+- The nemesis uses `world.heal()` between faults, because there is no way to undo one
+  partition. With `--faults swarm`, that also stops the random faults at the first
+  heal, after a few seconds.
+
+Open questions (for the owner), adding to the list:
+
+18. Should norn reject, or warn on, `Io` features the real 0.17 `Io` lacks (connect
+    timeouts)? Otherwise code passes under norn and panics in production.
+19. The nemesis needs to remove one partition without ending swarm faults. Add
+    `world.unpartition(a, b)` (or make `heal` take what to heal) to section 3?
+20. The blog draft needs owner decisions: links (Jepsen posts, repository), the name
+    under which it is published, and whether to show the ReadIndex fix as well.
