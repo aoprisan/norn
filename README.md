@@ -1,1 +1,75 @@
 # norn
+
+**Deterministic simulation testing for any Zig 0.17 program.**
+
+Since Zig 0.16, I/O is an interface: code that does I/O takes an `std.Io`, the same way
+code that allocates takes an `std.mem.Allocator`. `norn` is an implementation of
+`std.Io` that does no real I/O. It runs your program inside a simulated universe:
+
+- **one thread, seeded scheduler**: every `async`, `concurrent`, `await`, mutex and
+  queue operation is ordered by a seeded PRNG, so one seed always means one execution;
+- **virtual time**: `sleep` and timeouts complete instantly; the clock jumps to the next event;
+- **simulated network**: hosts, streams, latency, reordering, partitions, resets, short reads;
+- **simulated disk**: torn writes, lost unsynced data, bit flips, full disk, slow fsync.
+
+When a run fails, norn prints the seed. The same seed replays the same failure,
+step for step, on any machine.
+
+```
+$ zig build sim -- --seeds 10000
+seed 0x9e3779b97f4a7c15 ... ok
+seed 0x3c6ef372fe94f82b ... FAIL: assertion "replica logs agree" (step 48211, t=12.402s virtual)
+replay: zig build sim -- --seed 0x3c6ef372fe94f82b --trace
+```
+
+> Status: design stage. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
+
+## Why
+
+The idea is not new: FoundationDB, TigerBeetle (VOPR) and Antithesis showed that
+deterministic simulation finds bugs that ordinary tests never reach. Until now this
+needed the whole program to be written around a custom I/O layer from day one.
+
+Since Zig 0.16 the I/O layer *is* the interface every library already accepts. If your
+program takes its `Io` from `main` and passes it down, norn can test it without code changes.
+
+## Quick look
+
+```zig
+const std = @import("std");
+const norn = @import("norn");
+const app = @import("my_app");
+
+test "kv server survives partitions" {
+    try norn.run(.{
+        .seeds = .{ .count = 1000 },
+        .faults = .swarm, // random fault mix per seed
+        .hosts = &.{ "server", "client-a", "client-b" },
+    }, struct {
+        fn scenario(world: *norn.World) !void {
+            try world.spawn("server", app.serve, .{});
+            try world.spawn("client-a", app.workload, .{ "server", 500 });
+            try world.spawn("client-b", app.workload, .{ "server", 500 });
+            try world.runFor(.fromSeconds(60));
+            world.heal(); // stop faults, check liveness
+            try world.runUntil(app.allAcked, .fromSeconds(30));
+        }
+    }.scenario);
+}
+```
+
+## Non-goals
+
+- Not a mocking library. You don't script return values; you describe a world and its faults.
+- Not a fuzzer for input bytes (use Zig's built-in fuzzer for that; the two combine well).
+- No real I/O ever escapes the simulation. An operation norn does not model is a loud panic,
+  never a silent passthrough to the OS.
+
+## Requirements
+
+- Zig 0.17.x
+- Linux x86_64 / aarch64 first; macOS next.
+
+## License
+
+MIT

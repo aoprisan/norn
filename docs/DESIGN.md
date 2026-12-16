@@ -1,0 +1,201 @@
+# norn: design and API sketch
+
+This is a sketch. The `std.Io` vtable in Zig 0.17 is the source of truth: read
+`lib/std/Io.zig`, `lib/std/Io/Threaded.zig` and `lib/std/Io/Evented.zig` before writing
+code, and adjust the names below to match.
+
+## 1. Core rule: determinism
+
+Given the same seed, the same program and the same norn version, a run produces the
+same **trace hash**. Everything that could vary is owned by norn:
+
+| Source of variation       | Owned by                                         |
+|---------------------------|--------------------------------------------------|
+| Task scheduling order     | `Scheduler` (single OS thread, seeded PRNG picks the next runnable task) |
+| Time (`now`, `sleep`, timeouts) | `Clock` (virtual nanoseconds, jumps to next timer) |
+| Randomness / entropy      | seeded PRNG behind `Io.random` / `Io.randomSecure` |
+| Network                   | `Net` (virtual hosts, links, fault model)         |
+| Files                     | `Disk` (per-host in-memory filesystem, fault model) |
+| Mutex / condition / queue | implemented on top of `Scheduler`                 |
+| DNS                       | static table in `World` config                    |
+
+Rules:
+
+- norn never makes a real syscall on behalf of the program under test.
+- An unsupported `Io` operation calls `norn.unsupported("op name")`, which panics with the
+  seed and step. No fallback to real I/O.
+- No `HashMap` iteration order, pointer addresses or thread ids may affect scheduling.
+- Every run records a trace (step, virtual time, host, task, event). The trace hash is
+  checked by the self-test: same seed twice must give the same hash.
+
+## 2. Architecture
+
+```
+            +-------------------------- World (seed, config) ---------------------------+
+            |                                                                           |
+ program -> |  norn.Io (implements std.Io vtable)                                       |
+ code       |     |          |             |               |                            |
+            |  Scheduler   Clock          Net             Disk          Trace           |
+            |  (fibers,    (virtual ns,   (hosts, links,  (per-host fs,  (events, hash, |
+            |   run queue,  timer heap)    fault model)    fault model)   replay)       |
+            |   PRNG)                                                                   |
+            +---------------------------------------------------------------------------+
+                                      ^
+                          Runner: many seeds, swarm faults, shrink, report
+```
+
+### Tasks and fibers (open decision #1)
+
+`async`/`concurrent` must suspend and resume many tasks on one OS thread, so norn needs
+stackful fibers. Options:
+
+1. Own small context switch (x86_64 + aarch64 assembly, about 100 lines each). Full control.
+2. Reuse what `std.Io.Evented` uses internally in 0.17, if it is reachable and stable.
+3. Depend on zio's coroutine core (`lalinsky/zio`).
+
+Default plan: option 1, guarded by a tiny interface, so 2 or 3 can replace it later.
+M0 confirmed this; see `docs/fibers.md` (vendor `std/Io/fiber.zig`'s switch, with a fix for
+a ReleaseFast miscompile in 0.17.1).
+Stack size per task is configurable; stack overflow guard pages in debug builds.
+
+`concurrent()` never returns `error.ConcurrencyUnavailable` under norn: concurrency is
+simulated, not real. (Config flag can force that error, to test fallback paths.)
+
+### Scheduler
+
+- Run queue of runnable tasks. At each step, the PRNG picks one (not FIFO): this is what
+  explores interleavings.
+- When no task is runnable, the clock advances to the earliest timer / network delivery /
+  disk completion.
+- When nothing is runnable and no events are pending: deadlock. Report it with the list
+  of blocked tasks and what each waits on.
+- Step limit and virtual-time limit per run, to catch livelocks.
+
+### Clock
+
+- `u64` virtual nanoseconds, starts at a seeded offset (catches code that assumes t=0).
+- Optional clock skew per host and occasional small jumps (config).
+- Monotonic and wall-clock views both derived from it.
+
+### Net
+
+- Virtual hosts with names and addresses. Listen, connect, accept, read, write, close.
+- Per-link fault model: latency distribution, reorder probability (for datagrams), drop,
+  connection reset, partition (bidirectional or one-way), short reads/writes, slow peer.
+- Streams keep TCP semantics (in-order, no duplication) unless the fault model breaks the
+  connection.
+- Later: UDP, TLS passthrough (real `std.crypto.tls` over a simulated stream works for free).
+
+### Disk
+
+- Per-host in-memory filesystem: dirs, files, rename, fsync.
+- Model of what survives a crash: data written but not synced may be lost or torn at
+  sector size; `rename` atomicity configurable.
+- Faults: write error, read error, bit flip on read, `NoSpaceLeft`, slow fsync.
+- `world.crash(host)` kills all tasks of a host and applies the crash model to its disk;
+  `world.restart(host, entry, args)` starts it again on the surviving disk.
+
+### Trace and replay
+
+- Each event: step, virtual time, host, task id, kind, small payload.
+- Stored in a ring buffer; full trace written to file only with `--trace`.
+- Trace hash (e.g. `std.hash.Wyhash`) over all events, printed at the end of each run.
+
+## 3. Public API sketch
+
+```zig
+const Duration = std.Io.Duration;   // { nanoseconds: i96 }; .fromSeconds(i64) etc.
+const Timestamp = std.Io.Timestamp; // { nanoseconds: i96 }
+
+pub const Config = struct {
+    seed: u64 = 0,                 // 0 = runner picks one (see note below), always printed
+    hosts: []const []const u8,
+    faults: Faults = .none,         // .none, .swarm, or explicit Faults.Custom
+    max_steps: u64 = 50_000_000,
+    max_virtual_time: Duration = .fromSeconds(3600),
+    stack_size: usize = 256 * 1024,
+    trace: TraceMode = .ring,
+};
+
+pub const World = struct {
+    pub fn init(gpa: std.mem.Allocator, config: Config) !*World;
+    pub fn deinit(w: *World) void;
+
+    /// The std.Io for a host. Give this to the code under test.
+    pub fn io(w: *World, host: []const u8) std.Io;
+
+    pub fn spawn(w: *World, host: []const u8, comptime f: anytype, args: anytype) !void;
+    pub fn runFor(w: *World, d: Duration) !void;
+    pub fn runUntil(w: *World, cond: anytype, timeout: Duration) !void;
+
+    // Faults you trigger yourself, in addition to the random fault model
+    pub fn partition(w: *World, a: []const []const u8, b: []const []const u8) void;
+    pub fn crash(w: *World, host: []const u8) void;
+    pub fn restart(w: *World, host: []const u8, comptime f: anytype, args: anytype) !void;
+    pub fn heal(w: *World) void;    // stop all faults (for liveness checks)
+
+    pub fn now(w: *World) Timestamp;    // virtual time; there is no `Instant` in 0.17
+    pub fn seed(w: *World) u64;
+};
+
+/// Run a scenario for many seeds. On failure: print seed, step, time, replay command.
+pub fn run(opts: RunOptions, comptime scenario: fn (*World) anyerror!void) !void;
+```
+
+Notes on the sketch, checked against Zig 0.17.1 (M0):
+
+- Time types are `std.Io.Duration` and `std.Io.Timestamp` (both `i96` nanoseconds).
+  `std.Io.Clock` has five clocks (`real`, `awake`, `boot`, `cpu_process`, `cpu_thread`);
+  norn derives all of them from virtual time. There is no `Instant` type.
+- `World.io(host)` returning `std.Io` matches 0.17: `Io` is a `{ userdata, vtable }`
+  value, passed by value. norn needs one `userdata` per host so ops know their host.
+- `seed = 0`: 0.17 has no global `getenv`. A library can only read `NORN_SEED` from an
+  `Environ` it is given: `std.testing.environ` under `zig build test`, or
+  `init.environ_map` in the `sim` runner's `main`. So `run`/`RunOptions` should take the
+  environment explicitly (or the seed source), rather than norn reading it globally.
+  A random seed needs real entropy: take it from the runner's real `Io`
+  (`io.randomSecure`), outside the simulation.
+- `spawn`/`restart` take `comptime f` + `args`, like `Io.async`. To run an unchanged
+  program, the common case is `f = app.main` with a per-host `std.process.Init` built by
+  norn (args, env, gpa, arena, `io`). How to pass per-host args/env is still open; see
+  `docs/main-entry.md`.
+- Programs that start their own tasks do it with `io.async` / `io.concurrent` /
+  `Group`; those become fibers of the calling host automatically. `World.spawn` is only
+  for the scenario.
+- `concurrent()` and `Group.concurrent()` can return `error.ConcurrencyUnavailable` by
+  contract; norn does not return it unless the config asks (section 2).
+
+### Swarm testing
+
+With `.faults = .swarm`, each seed also draws its own fault mix: some seeds have no
+network faults but heavy disk faults, some only partitions, and so on. This finds more
+bugs than one fixed mix (technique from Groce et al., "Swarm Testing", ISSTA 2012).
+
+### Shrinking (later)
+
+On failure, try to reproduce with: fewer fault types, lower fault rates, shorter run.
+Keep the smallest config that still fails. Print it next to the seed.
+
+## 4. Milestones
+
+| M  | Content                                                         | Done when | Status |
+|----|-----------------------------------------------------------------|-----------|--------|
+| M0 | Read 0.17 `std.Io`; list every vtable op; decide fiber option    | `docs/io-ops.md` lists each op as: simulate / unsupported / later | done (2026-12-16): `docs/io-ops.md`, `docs/fibers.md`, `docs/main-entry.md` |
+| M1 | Fibers + scheduler + clock; `async`, `await`, `sleep`, mutex, queue | Self-test: 1000 seeds, same seed gives same trace hash | |
+| M2 | Disk model + crash/restart                                      | Demo: a naive "write then rename" log loses data under crash, norn finds it | |
+| M3 | Net model (TCP-like streams) + partitions                       | Demo: echo server + client, faults injected, replay works | |
+| M4 | Runner: many seeds, swarm, report, replay command, `--trace`    | `zig build sim -- --seeds N` and `--seed X` | |
+| M5 | Launch demo: small replicated KV store with a real bug found by norn | Blog post draft + recorded run | |
+| M6 | Shrinking, macOS, UDP, per-host clock skew                      | After launch | |
+
+## 5. Open questions
+
+1. ~~Fibers: own switch vs `std.Io.Evented` internals vs zio.~~ Answered in M0:
+   own switch vendored from `std.Io.fiber`. See `docs/fibers.md`.
+2. Which `std.Io` ops in 0.17 reach the OS outside the vtable (e.g. direct `std.posix`
+   calls in some std code)? Those break determinism and must be listed in the docs.
+   Answered in M0: `docs/io-ops.md`, last section.
+3. How to handle `std.process.Init` ("juicy main") so a program's `main` can be started
+   unchanged inside a simulated host. Answered in M0: `docs/main-entry.md` (call
+   `main` with a hand-built `Init`). Still open: the public API for per-host args/env.
+4. Name check: is `norn` free on GitHub, Codeberg, Zigistry?

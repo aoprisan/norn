@@ -1,0 +1,7 @@
+.{
+    .name = .norn,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .fingerprint = 0xe35841ad1a0a7ab,
+}
