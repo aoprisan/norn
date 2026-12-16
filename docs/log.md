@@ -390,8 +390,8 @@ What:
   - `zig build -Dtarget=aarch64-macos` and `x86_64-macos` now compile, test binaries
     included (`just cross`, part of `just ci`). They are untested at runtime; nobody has
     run them on a Mac yet.
-  - The aarch64 fiber switch has still never run: this machine is x86_64. A run of the
-    test suite as aarch64-linux under qemu was started but is very slow.
+  - The test suite ran as aarch64-linux under qemu (`just aarch64`). It was the first
+    time the aarch64 fiber switch ran at all, and it found three bugs (below).
 - All M1–M5 digests are unchanged: every new draw comes after the old ones, and skew
   is off by default.
 
@@ -409,6 +409,17 @@ What was hard:
   - "Same failure" now also compares the failing task's error.
   - Even so, a shrunk replay is a different run of the same seed: with fewer kinds
     there are fewer random draws, so the schedule moves. Only the failure stays.
+- aarch64, under qemu. The first run looked very slow; in fact it was hung, at 1s of
+  CPU in 24 minutes: a crash, then a deadlock in the crash handler. Three bugs, all
+  in `fiber.zig`, details in `docs/fibers.md`:
+  - `.x30` in the clobber list is ignored by LLVM; only `.lr` works.
+  - `.x18` is missing, which is right on Darwin and wrong on Linux.
+  - The trampoline did not clear the link register, so Debug's stack-trace-on-free
+    unwound out of the fiber into garbage.
+
+  The first two are in std 0.17.1's own fiber code. After the fixes, all tests pass in
+  every mode on aarch64, and the runner's digests equal the x86_64 ones: a seed
+  replays the same across architectures.
 - `Stat.nlink` is `u16` on macOS: the first, and so far only, compile error there.
 - None of the planted bugs needs a fault: every shrink so far ends at "fault kinds none".
   Nothing in the repository yet fails only under a fault, which would show shrinking
@@ -422,4 +433,8 @@ Open questions (for the owner), adding to the list:
     flag, so that old swarm digests did not move.
 23. Shrinking stops at fault kinds. Lower rates and a shorter run (stop at the failure
     time) are the next steps; worth it before there is a workload that needs them?
-24. Run the test suite on a real Mac (both archs) before claiming macOS support.
+24. Run the test suite on a real Mac (both archs) before claiming macOS support. The
+    x30 fix matters there too: before it, an Apple Silicon run would most likely have
+    crashed.
+25. Report the aarch64 `lr`/`x18` clobber gaps in std 0.17.1 upstream, with the
+    `rsi`/`x1` one from M1?

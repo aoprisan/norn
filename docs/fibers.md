@@ -75,7 +75,27 @@ A ping-pong program with two fibers and the main context, on 256 KiB stacks:
   of the fiber. So norn needs no signal handler of its own for overflow reporting.
   (`std.posix.mprotect` does not exist in 0.17; use `std.os.linux.mprotect` or
   `std.process.protectMemory`.)
-- Compiles for aarch64-linux, aarch64-macos and x86_64-macos; not run (no emulator here).
+- Compiles for aarch64-linux, aarch64-macos and x86_64-macos. aarch64-linux runs under
+  qemu user mode (`just aarch64`, M6); macOS has not been run.
+
+**Three more aarch64 bugs, found in M6** the first time the suite ran on aarch64 (qemu).
+Before that it had only been compiled. The first two are in std 0.17.1's aarch64 switch
+too.
+- `x30` in the clobber list does nothing: LLVM only honours the name `lr`. In
+  ReleaseFast it kept a global's address in x30 across the switch and crashed after
+  it. norn lists `.lr` as well.
+- `x18`, the platform register, is not in the list. That is right on Darwin and Windows,
+  where it is reserved and LLVM rejects the clobber. On Linux it is an ordinary
+  temporary, and the scheduler read back a task pointer a fiber had overwritten. norn
+  adds `.x18` except on Darwin and Windows.
+- The trampoline left the scheduler's `x30` in place. In Debug, `testing.allocator`
+  captures a stack trace on every free, and the DWARF unwinder followed that link
+  register out of the fiber into the scheduler's frame and segfaulted. Then the crash
+  handler deadlocked, which looked like a hang. The trampoline now zeroes `x30`, the
+  aarch64 counterpart of the null return address on x86_64.
+- With the fixes, the 66 tests pass on aarch64-linux in all three modes, and the
+  runner's digests match x86_64 bit for bit (bank, log under swarm, echo, kv: 200 seeds
+  each).
 
 The essential setup, for reference:
 
@@ -134,5 +154,5 @@ clobber fix**, behind a tiny internal interface (`Fiber.init(stack, entry)`,
 - zio stays the fallback if Windows support is ever wanted; the internal interface keeps
   that swap cheap.
 
-Possible follow-up: report the `rsi`/`x1` clobber bug upstream (not done; reporting it
-is the owner's call).
+Possible follow-up: report the `rsi`/`x1` clobber bug and the aarch64 `lr`/`x18` gaps
+upstream (not done; reporting it is the owner's call).

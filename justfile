@@ -63,6 +63,11 @@ cross: check-zig
     zig test src/root.zig -target aarch64-macos --test-no-exec
     zig test src/root.zig -target x86_64-macos --test-no-exec
 
+# aarch64 Linux under qemu user mode (needs qemu-aarch64-static; slow, not part of ci)
+aarch64: check-zig
+    zig test src/root.zig -target aarch64-linux -O ReleaseSafe --test-no-exec -femit-bin=zig-out/norn-test-aarch64
+    qemu-aarch64-static zig-out/norn-test-aarch64
+
 # swarm mode: random fault mix per seed
 swarm n=seeds workload="log": check-zig
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload {{workload}} --faults swarm --self-test

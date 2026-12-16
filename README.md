@@ -38,8 +38,8 @@ from the environment you pass it, so `NORN_SEED=0x... zig build test` replays a 
 
 > Status: M1-M6 are done: scheduler and virtual time, disk with crash and restart,
 > TCP-like network with partitions, UDP, per-host clock skew, the runner with
-> shrinking, and the launch demo below. Tested on Linux x86_64; aarch64 Linux and macOS build but
-> are untested at runtime. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
+> shrinking, and the launch demo below. Tested on Linux x86_64 and aarch64 (under qemu, same digests);
+> macOS builds but is untested at runtime. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
 
 ## Why
 
