@@ -22,6 +22,11 @@ pub const Kind = enum(u8) {
     cancel,
     output,
     clock,
+    // New kinds go last: the enum value is hashed, so reordering changes every hash.
+    disk,
+    crash,
+    restart,
+    fault,
 };
 
 pub const Event = struct {

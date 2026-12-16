@@ -88,11 +88,27 @@ simulated, not real. (Config flag can force that error, to test fallback paths.)
 
 ### Disk
 
-- Per-host in-memory filesystem: dirs, files, rename, fsync.
-- Model of what survives a crash: data written but not synced may be lost or torn at
-  sector size; `rename` atomicity configurable.
-- Faults: write error, read error, bit flip on read, `NoSpaceLeft`, slow fsync.
-- `world.crash(host)` kills all tasks of a host and applies the crash model to its disk;
+- Per-host in-memory filesystem: dirs, files, hard links, rename, fsync, flock, per-host
+  cwd (`src/Disk.zig`; the `std.Io` ops are in `src/World.zig`).
+- Model of what survives a crash (as built in M2): each node has a current state and a
+  durable state, plus a log of changes since its last fsync. fsync of a file makes its
+  data durable; fsync of a directory makes its entries durable. A crash keeps, per node,
+  the durable state plus a random prefix of its log; the last write kept may be torn at
+  a 512-byte sector boundary. So: a file and its directory entry need separate fsyncs; a
+  rename inside one directory is atomic, a rename across directories is not; writes to
+  one file persist in order. This is the strict POSIX reading (ext4 and others are often
+  kinder), chosen because it is what portable code may rely on. Rename atomicity is
+  fixed by this rule rather than configurable; revisit if a target needs otherwise.
+- A failed fsync drops the pending changes for good (Linux "fsyncgate"): they stay
+  visible, but a later fsync does not write them and a crash loses them.
+- Latency: every disk op is a scheduling point; data ops take 0-20µs, metadata ops
+  0-50µs, fsync 0.1-2ms of virtual time. A change is applied before the wait and fsync
+  takes effect after it, so a crash during an op sees it pending.
+- Faults with `.swarm` (each on for about half the seeds): write error, short write, read
+  error, short read, bit flip on read (the copy, not the disk), fsync error,
+  `NoSpaceLeft`, slow disk (latency x2-x20). Not yet: shuffled `dirRead` order.
+- `world.crash(host)` kills all tasks of a host where they are (no unwinding), drops its
+  handles and locks, and applies the crash model to its disk;
   `world.restart(host, entry, args)` starts it again on the surviving disk.
 
 ### Trace and replay
@@ -130,8 +146,8 @@ pub const World = struct {
 
     // Faults you trigger yourself, in addition to the random fault model
     pub fn partition(w: *World, a: []const []const u8, b: []const []const u8) void;
-    pub fn crash(w: *World, host: []const u8) void;
-    pub fn restart(w: *World, host: []const u8, comptime f: anytype, args: anytype) !void;
+    pub fn crash(w: *World, host: []const u8) CrashError!void;   // { UnknownHost, HostDown }
+    pub fn restart(w: *World, host: []const u8, comptime f: anytype, args: anytype) RestartError!void; // { OutOfMemory, UnknownHost, HostUp }
     pub fn heal(w: *World) void;    // stop all faults (for liveness checks)
 
     pub fn now(w: *World) Timestamp;    // virtual time; there is no `Instant` in 0.17
@@ -155,13 +171,17 @@ Notes on the sketch, checked against Zig 0.17.1 (M0):
 
 - M1 implemented `init`, `deinit`, `io`, `spawn`, `runFor`, `runUntil`, `now`, `seed`,
   plus `traceHash` and `writeReport` (added: tests and the runner need them).
-  `partition`, `crash`, `restart`, `heal` come with M2/M3.
+  M2 added `crash` and `restart`. `partition` and `heal` come with M3.
+- `crash` and `restart` are called from the scenario. While a host is down, `spawn` on
+  it returns `error.HostDown`, but `io(host)` still works from the scenario, to inspect
+  or prepare its disk. File ops called from the scenario never wait and never fault.
 - `runFor(d)` succeeds if every task finishes or blocks forever before `d`: an idle
   system is fine. `runUntil(cond, timeout)` returns `error.Deadlock` if nothing can run
   and `cond` is false, `error.Timeout` if `timeout` passes first. `cond` is a function
   taking nothing or `*World`.
-- Each error set is precise: `InitError`, `SpawnError`, `RunError` (`TaskFailed`,
-  `Deadlock`, `Timeout`, `StepLimitExceeded`, `TimeLimitExceeded`).
+- Each error set is precise: `InitError`, `SpawnError` (`OutOfMemory`, `UnknownHost`,
+  `HostDown`), `RunError` (`TaskFailed`, `Deadlock`, `Timeout`, `StepLimitExceeded`,
+  `TimeLimitExceeded`), `CrashError`, `RestartError`.
 - `TraceMode` is `.hash` (hash only) or `.ring` (hash plus the last 256 events for the
   report).
 
@@ -203,7 +223,7 @@ Keep the smallest config that still fails. Print it next to the seed.
 |----|-----------------------------------------------------------------|-----------|--------|
 | M0 | Read 0.17 `std.Io`; list every vtable op; decide fiber option    | `docs/io-ops.md` lists each op as: simulate / unsupported / later | done (2026-12-16): `docs/io-ops.md`, `docs/fibers.md`, `docs/main-entry.md` |
 | M1 | Fibers + scheduler + clock; `async`, `await`, `sleep`, mutex, queue | Self-test: 1000 seeds, same seed gives same trace hash | done (2026-12-16): `zig build sim -- --self-test --seeds 1000` passes, same digest in Debug, ReleaseSafe, ReleaseFast |
-| M2 | Disk model + crash/restart                                      | Demo: a naive "write then rename" log loses data under crash, norn finds it | |
+| M2 | Disk model + crash/restart                                      | Demo: a naive "write then rename" log loses data under crash, norn finds it | done (2026-12-16): `zig build sim -- --workload log --buggy` fails on the first seed with `AckedRecordLost`; the correct version passes 1000 seeds, with and without swarm faults |
 | M3 | Net model (TCP-like streams) + partitions                       | Demo: echo server + client, faults injected, replay works | |
 | M4 | Runner: many seeds, swarm, report, replay command, `--trace`    | `zig build sim -- --seeds N` and `--seed X` | |
 | M5 | Launch demo: small replicated KV store with a real bug found by norn | Blog post draft + recorded run | |

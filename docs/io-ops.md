@@ -97,7 +97,7 @@ milestone column only says when the panic goes away. Nothing falls back to the r
 | `dirCreateFileAtomic` | Create a temp file to be linked/renamed into place (`File.Atomic`) | simulate | M2. Important for the crash model: `File.Atomic.replace` = `dirRename`, `link` = `fileHardLink` or `dirRenamePreserve` (`Io/File/Atomic.zig`). Temp name from `random`, so it is seeded. |
 | `dirOpenFile` | Open an existing file | simulate | M2 |
 | `dirClose` | Close dir handles | simulate | M2. Closing a handle norn does not know is a panic (catches double close). |
-| `dirRead` | Read directory entries | simulate | M2. Entry order is a model choice: sorted by default, PRNG-shuffled per seed as a fault (real filesystems do not sort). |
+| `dirRead` | Read directory entries | simulate | M2. Entry order is a model choice: sorted by name, without `.` and `..` (as `Threaded` filters them). PRNG-shuffled order as a fault is not done yet. |
 | `dirRealPath` | Absolute path of an open dir | later | Simple once paths are tracked per host. |
 | `dirRealPathFile` | Absolute path of a path relative to a dir | later | |
 | `dirDeleteFile` | unlinkat | simulate | M2 |
@@ -111,7 +111,7 @@ milestone column only says when the panic goes away. Nothing falls back to the r
 | `dirSetPermissions` | fchmod on a dir | later | |
 | `dirSetFilePermissions` | fchmodat | later | |
 | `dirSetTimestamps` | utimensat | later | |
-| `dirHardLink` | linkat | later | M2 if a target program needs it. |
+| `dirHardLink` | linkat | simulate | M2. Came almost free with `fileHardLink`. |
 
 ## File system: files (28 ops)
 
@@ -125,8 +125,8 @@ milestone column only says when the panic goes away. Nothing falls back to the r
 | `fileWriteFilePositional` | copy_file_range-like, explicit offset | simulate | M2. Same as above. |
 | `fileReadPositional` | preadv; 0 at EOF | simulate | M2. Fault injection: short read, bit flip, `InputOutput`. |
 | `fileSeekBy` | lseek relative | simulate | M2 |
-| `fileSeekTo` | lseek absolute | simulate | M2. Since M1 this, `fileSeekBy`, `fileReadPositional` and `fileWritePositional` return `error.Unseekable` on stdio (as a pipe would), because `File.Writer` probes them there; other files call `norn.unsupported` until M2. |
-| `fileSync` | fsync | simulate | M2. Defines what survives `world.crash`. Fault: slow fsync, fsync error. |
+| `fileSeekTo` | lseek absolute | simulate | M2. This, `fileSeekBy`, `fileReadPositional` and `fileWritePositional` return `error.Unseekable` on stdio (as a pipe would), because `File.Writer` probes them there. |
+| `fileSync` | fsync | simulate | M2. Defines what survives `world.crash`. Works on a directory opened as a file (`dir.openFile(io, ".", .{})`), which is how std code fsyncs a directory. Fault: slow fsync, fsync error (pending changes then dropped). |
 | `fileIsTty` | isatty | simulate | M1. `false` for everything unless the host config says stdout is a terminal. |
 | `fileEnableAnsiEscapeCodes` | Turn on ANSI handling (Windows) | simulate | M1. Returns `error.NotTerminalDevice` unless a tty is simulated. |
 | `fileSupportsAnsiEscapeCodes` | Can this file take ANSI codes | simulate | M1. `false` by default, keeps output plain and deterministic. |
@@ -199,8 +199,8 @@ milestone column only says when the panic goes away. Nothing falls back to the r
 
 | plan | count |
 |---|---|
-| simulate | 74 |
-| later | 23 |
+| simulate | 75 |
+| later | 22 |
 | unsupported | 9 |
 | **total** | **106** |
 
@@ -209,7 +209,7 @@ Simulate, by milestone (the milestone in which the op is first implemented):
 | milestone | count | ops |
 |---|---|---|
 | M1 | 28 | the 14 concurrency/cancel/futex ops; `now`, `clockResolution`, `sleep`, `random`, `randomSecure`, `crashHandler`; `operate` (stdio only), `lockStderr`, `tryLockStderr`, `unlockStderr`, `fileIsTty`, `fileEnableAnsiEscapeCodes`, `fileSupportsAnsiEscapeCodes`, `progressParentFile` |
-| M2 | 35 | directory and file ops (plus `operate` on files, `fileStat`/`fileClose` beyond stdio), `processCurrentPath`, `processSetCurrentDir`, `processSetCurrentPath` |
+| M2 | 36 | directory and file ops (plus `operate` on files, `fileStat`/`fileClose` beyond stdio), `processCurrentPath`, `processSetCurrentDir`, `processSetCurrentPath`; `dirHardLink` moved here from later |
 | M3 | 11 | `netListenIp`, `netAccept`, `netConnectIp`, `netSocketCreatePair`, `netWriteFile`, `netClose`, `netShutdown`, `netLookup`, and the 3 batch ops; plus `operate` for `net_read`/`net_write` (counted under M1) |
 
 M1's "Done when" criterion only needs 20 of the 28: the 14 concurrency ops plus `now`,

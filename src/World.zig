@@ -12,6 +12,7 @@ const assert = std.debug.assert;
 const fiber = @import("fiber.zig");
 const Prng = @import("Prng.zig");
 const Trace = @import("Trace.zig");
+const Disk = @import("Disk.zig");
 const root = @import("root.zig");
 
 const World = @This();
@@ -21,8 +22,8 @@ pub const Timestamp = Io.Timestamp;
 
 pub const Faults = enum {
     none,
-    /// Each seed draws its own fault mix. No faults are modelled yet (M1), so this is
-    /// currently the same as `none`.
+    /// Each seed draws its own fault mix: disk errors, short reads and writes, bit flips,
+    /// failed fsyncs, a slow disk. Crashes are never random; the scenario calls `crash`.
     swarm,
 };
 
@@ -40,7 +41,9 @@ pub const Config = struct {
 pub const default_seed: u64 = 0x9e3779b97f4a7c15;
 
 pub const InitError = error{ OutOfMemory, TooManyHosts, DuplicateHost };
-pub const SpawnError = error{ OutOfMemory, UnknownHost };
+pub const SpawnError = error{ OutOfMemory, UnknownHost, HostDown };
+pub const CrashError = error{ UnknownHost, HostDown };
+pub const RestartError = error{ OutOfMemory, UnknownHost, HostUp };
 pub const RunError = error{
     /// A task started with `spawn` returned an error.
     TaskFailed,
@@ -57,6 +60,10 @@ config: Config,
 seed_value: u64,
 /// Every scheduling decision comes from this stream, nothing else.
 sched_prng: Prng,
+/// Fault injection and crash outcomes. A separate stream, so that enabling a fault does
+/// not shift the schedule by itself.
+fault_prng: Prng,
+disk_faults: DiskFaults,
 trace: Trace,
 step: u64 = 0,
 /// Virtual nanoseconds since the world started.
@@ -104,6 +111,13 @@ const Host = struct {
     stderr: std.ArrayList(u8) = .empty,
     stderr_mutex: Io.Mutex = .init,
     stderr_writer: Io.File.Writer,
+    disk: Disk,
+    cwd: *Disk.Node,
+    /// Open files and directories; fd = index + `first_fd`. The lowest free slot is
+    /// reused, as POSIX requires, so fd numbers are deterministic.
+    fds: std.ArrayList(?Handle) = .empty,
+    /// False between `crash` and `restart`.
+    up: bool = true,
 
     pub fn io(h: *Host) Io {
         return .{ .userdata = h, .vtable = &vtable };
@@ -152,7 +166,7 @@ const Task = struct {
         no_result: *const fn (context: *const anyopaque) void,
     };
     const State = enum { runnable, running, blocked, done };
-    const Wait = enum { none, futex, await, group, sleep };
+    const Wait = enum { none, futex, await, group, sleep, disk };
     const WakeReason = enum { notified, timeout, canceled };
 };
 
@@ -201,6 +215,8 @@ pub fn init(gpa: Allocator, config: Config) InitError!*World {
         .config = config,
         .seed_value = seed_value,
         .sched_prng = .init(setup.next()),
+        .fault_prng = undefined,
+        .disk_faults = .{},
         .trace = .init(config.trace, 0),
         .clock_base = .{
             .real = y2020_ns + @as(i96, @intCast(setup.below(@intCast(10 * year_ns)))),
@@ -216,9 +232,15 @@ pub fn init(gpa: Allocator, config: Config) InitError!*World {
             .name = name,
             .prng = .init(setup.next()),
             .stderr_writer = undefined,
+            .disk = .init(gpa, w.clock_base.real),
+            .cwd = undefined,
         };
+        h.cwd = h.disk.root;
         h.stderr_writer = .initStreaming(.stderr(), h.io(), &.{});
     }
+    // Drawn after everything above, so adding faults did not change M1 trace hashes.
+    w.fault_prng = .init(setup.next());
+    if (config.faults == .swarm) w.disk_faults = .draw(&setup);
     return w;
 }
 
@@ -239,6 +261,8 @@ pub fn deinit(w: *World) void {
     for (w.hosts) |*h| {
         h.stdout.deinit(gpa);
         h.stderr.deinit(gpa);
+        h.disk.deinit();
+        h.fds.deinit(gpa);
     }
     gpa.free(w.hosts);
     gpa.destroy(w);
@@ -253,6 +277,7 @@ pub fn io(w: *World, host: []const u8) Io {
 /// `error.TaskFailed`.
 pub fn spawn(w: *World, host: []const u8, comptime f: anytype, args: anytype) SpawnError!void {
     const h = w.hostByName(host) orelse return error.UnknownHost;
+    if (!h.up) return error.HostDown;
     const Args = @TypeOf(args);
     const Wrapper = struct {
         fn start(context: *const anyopaque) void {
@@ -266,6 +291,34 @@ pub fn spawn(w: *World, host: []const u8, comptime f: anytype, args: anytype) Sp
         }
     };
     _ = try w.createTask(h, .root, std.mem.asBytes(&args), .of(Args), 0, .@"1", .{ .no_result = Wrapper.start });
+}
+
+/// Power loss on `host`: its tasks stop where they are, its open handles are gone, and
+/// its disk keeps only what the crash model lets survive (see `Disk.zig`). The host stays
+/// down until `restart`. Its disk can still be inspected through `io(host)` meanwhile.
+pub fn crash(w: *World, host: []const u8) CrashError!void {
+    assert(w.current == null); // called from the scenario, not from a task
+    const h = w.hostByName(host) orelse return error.UnknownHost;
+    if (!h.up) return error.HostDown;
+    w.killTasks(h);
+    h.fds.clearRetainingCapacity();
+    h.disk.crash(&w.fault_prng);
+    h.cwd = h.disk.root;
+    h.stderr_mutex = .init;
+    h.up = false;
+    w.trace.record(.{ .step = w.step, .time = w.vt, .host = h.index, .task = 0, .kind = .crash, .arg = 0 });
+}
+
+/// Brings a crashed host back and starts `f(args...)` on it, on the disk the crash left.
+pub fn restart(w: *World, host: []const u8, comptime f: anytype, args: anytype) RestartError!void {
+    const h = w.hostByName(host) orelse return error.UnknownHost;
+    if (h.up) return error.HostUp;
+    h.up = true;
+    w.trace.record(.{ .step = w.step, .time = w.vt, .host = h.index, .task = 0, .kind = .restart, .arg = 0 });
+    w.spawn(host, f, args) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownHost, error.HostDown => unreachable,
+    };
 }
 
 /// Runs the world for `d` of virtual time.
@@ -322,6 +375,7 @@ pub fn writeReport(w: *World, out: *Io.Writer) Io.Writer.Error!void {
     if (w.failure) |f| try out.print("task {d} on host {s} failed: error.{s}\n", .{
         f.task, w.hosts[f.host].name, f.err,
     });
+    for (w.hosts) |*h| if (!h.up) try out.print("  host {s} is down (crashed)\n", .{h.name});
     for (w.live.items) |t| {
         if (t.state == .done) continue;
         try out.print("  task {d} ({t}) on {s}: {t}", .{ t.id, t.kind, t.host.name, t.state });
@@ -570,7 +624,41 @@ fn destroyTask(w: *World, t: *Task) void {
         _ = w.live.orderedRemove(i);
         break;
     };
+    // Stale timers are dropped lazily, but they must not outlive the task they point to.
+    var i = w.timers.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (w.timers.items[i].task == t) _ = w.timers.popIndex(i);
+    }
     w.freeTask(t);
+}
+
+/// Stops every task of `h` where it is. Their stacks are dropped without unwinding, as a
+/// power loss would; nothing they hold is released except through the crash itself.
+fn killTasks(w: *World, h: *Host) void {
+    var gi = w.groups.items.len;
+    while (gi > 0) {
+        gi -= 1;
+        const g = w.groups.items[gi];
+        if (g.members.items[0].host == h) w.destroyGroup(g);
+    }
+    var i = w.live.items.len;
+    while (i > 0) {
+        i -= 1;
+        const t = w.live.items[i];
+        if (t.host != h) continue;
+        if (t.awaiter) |a| if (a.host != h)
+            std.debug.panic("norn: a task on host {s} awaits a task on crashed host {s}", .{ a.host.name, h.name });
+        for (w.runnable.items, 0..) |x, j| if (x == t) {
+            _ = w.runnable.orderedRemove(j);
+            break;
+        };
+        for (w.futex_waiters.items, 0..) |x, j| if (x == t) {
+            _ = w.futex_waiters.orderedRemove(j);
+            break;
+        };
+        w.destroyTask(t);
+    }
 }
 
 fn freeTask(w: *World, t: *Task) void {
@@ -660,6 +748,286 @@ fn deadlineOf(w: *const World, timeout: Io.Timeout) ?u64 {
             break :blk if (rel <= w.vt) w.vt else std.math.lossyCast(u64, rel);
         },
     };
+}
+
+// ---------------------------------------------------------------------------------------
+// Disk: handles, latency, faults
+// ---------------------------------------------------------------------------------------
+
+/// Chances are per 10_000 operations. All zero unless `faults = .swarm`.
+const DiskFaults = struct {
+    write_error: u32 = 0,
+    short_write: u32 = 0,
+    read_error: u32 = 0,
+    short_read: u32 = 0,
+    bit_flip: u32 = 0,
+    sync_error: u32 = 0,
+    no_space: u32 = 0,
+    /// Latency multiplier.
+    slow: u32 = 1,
+
+    const Kind = enum(u8) { write_error, short_write, read_error, short_read, bit_flip, sync_error, no_space };
+
+    /// Swarm: each fault is on for about half the seeds, at its own rate.
+    fn draw(p: *Prng) DiskFaults {
+        var f: DiskFaults = .{};
+        inline for (@typeInfo(Kind).@"enum".field_names) |name| {
+            if (p.chance(1, 2)) @field(f, name) = @intCast(1 + p.below(200));
+        }
+        if (p.chance(1, 3)) f.slow = @intCast(2 + p.below(19));
+        return f;
+    }
+};
+
+const first_fd = 3;
+
+const Handle = struct {
+    node: *Disk.Node,
+    read: bool,
+    write: bool,
+    /// Offset for streaming reads and writes.
+    pos: u64 = 0,
+    lock: Io.File.Lock = .none,
+};
+
+const DiskOp = enum(u8) { open, create, mkdir, close, read, write, sync, rename, unlink, rmdir, link, truncate, lock, unlock };
+
+fn badHandle(h: *Host, fd: Io.File.Handle) noreturn {
+    std.debug.panic("norn: handle {d} is not open on host {s} (closed twice, or used after close?), seed 0x{x:0>16}", .{
+        fd, h.name, h.world.seed_value,
+    });
+}
+
+fn handleOf(h: *Host, fd: Io.File.Handle) *Handle {
+    if (fd >= first_fd) {
+        const i: usize = @intCast(fd - first_fd);
+        if (i < h.fds.items.len) if (h.fds.items[i]) |*x| return x;
+    }
+    badHandle(h, fd);
+}
+
+fn openFd(h: *Host, x: Handle) Io.File.Handle {
+    for (h.fds.items, 0..) |*slot, i| if (slot.* == null) {
+        slot.* = x;
+        return @intCast(i + first_fd);
+    };
+    h.fds.append(h.world.gpa, x) catch @panic("norn: out of memory");
+    return @intCast(h.fds.items.len - 1 + first_fd);
+}
+
+fn closeFd(h: *Host, fd: Io.File.Handle) void {
+    releaseLock(h, fd);
+    h.fds.items[@intCast(fd - first_fd)] = null;
+}
+
+/// The node a `Dir` handle refers to. It may be a file; path lookups then fail with
+/// `error.NotDir`.
+fn dirNode(h: *Host, dir: Io.Dir) *Disk.Node {
+    if (dir.handle == std.posix.AT.FDCWD) return h.cwd;
+    return handleOf(h, dir.handle).node;
+}
+
+fn fsNow(h: *Host) i96 {
+    return h.world.clockNow(.real);
+}
+
+/// Start of a file system op: a cancelation point, when called from a task.
+fn fsEnter(h: *Host) Io.Cancelable!void {
+    if (h.world.current) |t| if (takeCancel(t)) return error.Canceled;
+}
+
+fn recordDisk(h: *Host, op: DiskOp, node: *const Disk.Node) void {
+    const w = h.world;
+    w.trace.record(.{
+        .step = w.step,
+        .time = w.vt,
+        .host = h.index,
+        .task = if (w.current) |t| t.id else 0,
+        .kind = .disk,
+        .arg = @as(u64, @backingInt(op)) << 56 | node.ino,
+    });
+}
+
+const Latency = enum { none, data, meta, sync };
+
+/// Time the current task spends in a disk op. Changes are applied before it and fsync
+/// takes effect after it, so a crash in the middle sees the change pending, not durable.
+/// The scenario itself never waits.
+fn diskWait(w: *World, latency: Latency) void {
+    if (w.current == null) return;
+    const base: u64, const span: u64 = switch (latency) {
+        .none => return w.maybeYield(),
+        .data => .{ 0, 20 * std.time.ns_per_us },
+        .meta => .{ 0, 50 * std.time.ns_per_us },
+        .sync => .{ 100 * std.time.ns_per_us, 2 * std.time.ns_per_ms },
+    };
+    const d = (base + w.sched_prng.below(span + 1)) * w.disk_faults.slow;
+    if (d == 0) return w.maybeYield();
+    _ = w.block(.disk, false, w.vt + d);
+}
+
+/// Draws whether a fault fires now. Never fires for the scenario's own calls.
+fn diskFault(w: *World, comptime kind: DiskFaults.Kind) bool {
+    const rate = @field(w.disk_faults, @tagName(kind));
+    if (rate == 0) return false;
+    const t = w.current orelse return false;
+    if (!w.fault_prng.chance(rate, 10_000)) return false;
+    w.record(t, .fault, @backingInt(kind));
+    return true;
+}
+
+fn statOf(n: *const Disk.Node) Io.File.Stat {
+    return .{
+        .inode = n.ino,
+        .nlink = switch (n.kind) {
+            .file => n.nlink,
+            .dir => 2,
+        },
+        .size = switch (n.kind) {
+            .file => n.data.items.len,
+            .dir => 4096,
+        },
+        .permissions = n.permissions,
+        .kind = kindOf(n),
+        .atime = .{ .nanoseconds = n.atime },
+        .mtime = .{ .nanoseconds = n.mtime },
+        .ctime = .{ .nanoseconds = n.ctime },
+        .block_size = 4096,
+    };
+}
+
+fn kindOf(n: *const Disk.Node) Io.File.Kind {
+    return switch (n.kind) {
+        .file => .file,
+        .dir => .directory,
+    };
+}
+
+const stdio_stat: Io.File.Stat = .{
+    .inode = 0,
+    .nlink = 1,
+    .size = 0,
+    .permissions = .default_file,
+    .kind = .character_device,
+    .atime = null,
+    .mtime = .zero,
+    .ctime = .zero,
+    .block_size = 4096,
+};
+
+/// flock. Converting a held lock releases it first, as Linux does.
+fn lockFd(h: *Host, fd: Io.File.Handle, mode: Io.File.Lock, nonblocking: bool) (Io.Cancelable || error{WouldBlock})!void {
+    if (handleOf(h, fd).lock == mode) return;
+    releaseLock(h, fd);
+    if (mode == .none) return;
+    while (true) {
+        // Re-read after every wait: the fd table may have grown and moved.
+        const x = handleOf(h, fd);
+        const n = x.node;
+        const free = !n.lock_exclusive and (mode == .shared or n.lock_shared == 0);
+        if (free) {
+            switch (mode) {
+                .shared => n.lock_shared += 1,
+                .exclusive => n.lock_exclusive = true,
+                .none => unreachable,
+            }
+            x.lock = mode;
+            recordDisk(h, .lock, n);
+            return;
+        }
+        if (nonblocking) return error.WouldBlock;
+        try impl.futexWait(h, &n.lock_word, n.lock_word, .none);
+    }
+}
+
+fn releaseLock(h: *Host, fd: Io.File.Handle) void {
+    const x = handleOf(h, fd);
+    const n = x.node;
+    switch (x.lock) {
+        .none => return,
+        .shared => n.lock_shared -= 1,
+        .exclusive => n.lock_exclusive = false,
+    }
+    x.lock = .none;
+    n.lock_word +%= 1;
+    recordDisk(h, .unlock, n);
+    impl.futexWake(h, &n.lock_word, std.math.maxInt(u32));
+}
+
+/// Writes `header`, then `data` with its last slice repeated `splat` times, stopping after
+/// `limit` bytes. Each slice is its own log entry, so a crash can tear between them.
+fn writeGather(h: *Host, n: *Disk.Node, offset: u64, header: []const u8, data: []const []const u8, splat: usize, limit: usize) usize {
+    const t_now = fsNow(h);
+    var done: usize = 0;
+    const Put = struct {
+        fn f(hh: *Host, node: *Disk.Node, off: u64, bytes: []const u8, left: usize, t: i96) usize {
+            const k = @min(bytes.len, left);
+            hh.disk.write(node, off, bytes[0..k], t);
+            return k;
+        }
+    };
+    done += Put.f(h, n, offset, header, limit, t_now);
+    if (data.len > 0) {
+        for (data[0 .. data.len - 1]) |d| done += Put.f(h, n, offset + done, d, limit - done, t_now);
+        for (0..splat) |_| done += Put.f(h, n, offset + done, data[data.len - 1], limit - done, t_now);
+    }
+    return done;
+}
+
+fn gatherLen(header: []const u8, data: []const []const u8, splat: usize) usize {
+    var total = header.len;
+    if (data.len > 0) {
+        for (data[0 .. data.len - 1]) |d| total += d.len;
+        total += data[data.len - 1].len * splat;
+    }
+    return total;
+}
+
+/// A write through a handle, at `offset`. Faults decide errors and short writes.
+fn fileWrite(h: *Host, x: *Handle, offset: u64, header: []const u8, data: []const []const u8, splat: usize) error{ NotOpenForWriting, InputOutput, NoSpaceLeft }!usize {
+    const w = h.world;
+    if (!x.write) return error.NotOpenForWriting;
+    if (diskFault(w, .write_error)) return error.InputOutput;
+    if (diskFault(w, .no_space)) return error.NoSpaceLeft;
+    const total = gatherLen(header, data, splat);
+    const limit = if (total > 1 and diskFault(w, .short_write)) 1 + w.fault_prng.below(total - 1) else total;
+    const n = writeGather(h, x.node, offset, header, data, splat, @intCast(limit));
+    recordDisk(h, .write, x.node);
+    return n;
+}
+
+/// A read through a handle, at `offset`. Faults decide errors, short reads, bit flips.
+fn fileRead(h: *Host, x: *Handle, offset: u64, data: []const []u8) error{ NotOpenForReading, IsDir, InputOutput }!usize {
+    const w = h.world;
+    if (x.node.kind == .dir) return error.IsDir;
+    if (!x.read) return error.NotOpenForReading;
+    if (diskFault(w, .read_error)) return error.InputOutput;
+    const content = x.node.data.items;
+    const start: usize = @intCast(@min(offset, content.len));
+    var avail = content.len - start;
+    var want: usize = 0;
+    for (data) |d| want += d.len;
+    if (@min(want, avail) > 1 and diskFault(w, .short_read)) avail = 1 + w.fault_prng.below(@min(want, avail) - 1);
+    var done: usize = 0;
+    for (data) |d| {
+        const k = @min(d.len, avail - done);
+        @memcpy(d[0..k], content[start + done ..][0..k]);
+        done += k;
+        if (k < d.len) break;
+    }
+    if (done > 0 and diskFault(w, .bit_flip)) {
+        // Corrupt the copy, not the disk: a transient read error.
+        var bit = w.fault_prng.below(done * 8);
+        for (data) |d| {
+            if (bit < d.len * 8) {
+                d[@intCast(bit / 8)] ^= @as(u8, 1) << @intCast(bit % 8);
+                break;
+            }
+            bit -= d.len * 8;
+        }
+    }
+    recordDisk(h, .read, x.node);
+    return done;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -879,10 +1247,18 @@ const impl = struct {
         if (w.current) |t| if (takeCancel(t)) return error.Canceled;
         switch (operation) {
             .file_write_streaming => |op| {
+                if (!is_stdio.file(op.file)) {
+                    const x = handleOf(h, op.file.handle);
+                    const n = fileWrite(h, x, x.pos, op.header, op.data, op.splat) catch |err|
+                        return .{ .file_write_streaming = err };
+                    x.pos += n;
+                    w.diskWait(.data);
+                    return .{ .file_write_streaming = n };
+                }
                 const out = switch (op.file.handle) {
                     1 => &h.stdout,
                     2 => &h.stderr,
-                    else => root.unsupported("operate(.file_write_streaming) on a file"),
+                    else => return .{ .file_write_streaming = error.NotOpenForWriting }, // stdin
                 };
                 var hasher: std.hash.Wyhash = .init(@intCast(op.file.handle));
                 const start_len = out.items.len;
@@ -898,8 +1274,19 @@ const impl = struct {
                 return .{ .file_write_streaming = written.len };
             },
             .file_read_streaming => |op| {
-                if (op.file.handle != 0) root.unsupported("operate(.file_read_streaming) on a file");
-                return .{ .file_read_streaming = error.EndOfStream };
+                if (is_stdio.file(op.file)) {
+                    if (op.file.handle != 0) return .{ .file_read_streaming = error.NotOpenForReading };
+                    return .{ .file_read_streaming = error.EndOfStream };
+                }
+                const x = handleOf(h, op.file.handle);
+                const n = fileRead(h, x, x.pos, op.data) catch |err|
+                    return .{ .file_read_streaming = err };
+                x.pos += n;
+                w.diskWait(.data);
+                var want: usize = 0;
+                for (op.data) |d| want += d.len;
+                if (n == 0 and want > 0) return .{ .file_read_streaming = error.EndOfStream };
+                return .{ .file_read_streaming = n };
             },
             .device_io_control => root.unsupported("operate(.device_io_control)"),
             .net_receive => root.unsupported("operate(.net_receive)"),
@@ -981,47 +1368,485 @@ const impl = struct {
     }
 
     pub fn fileIsTty(userdata: ?*anyopaque, file: Io.File) Io.Cancelable!bool {
-        _ = userdata;
-        if (!is_stdio.file(file)) root.unsupported("fileIsTty on a file");
+        if (!is_stdio.file(file)) _ = handleOf(hostOf(userdata), file.handle);
         return false;
     }
 
     pub fn fileEnableAnsiEscapeCodes(userdata: ?*anyopaque, file: Io.File) Io.File.EnableAnsiEscapeCodesError!void {
-        _ = userdata;
-        if (!is_stdio.file(file)) root.unsupported("fileEnableAnsiEscapeCodes on a file");
+        if (!is_stdio.file(file)) _ = handleOf(hostOf(userdata), file.handle);
         return error.NotTerminalDevice;
     }
 
     pub fn fileSupportsAnsiEscapeCodes(userdata: ?*anyopaque, file: Io.File) Io.Cancelable!bool {
-        _ = userdata;
-        if (!is_stdio.file(file)) root.unsupported("fileSupportsAnsiEscapeCodes on a file");
+        if (!is_stdio.file(file)) _ = handleOf(hostOf(userdata), file.handle);
         return false;
     }
 
     // stdio is not seekable, as with a pipe; `File.Writer`/`File.Reader` then switch to
-    // streaming mode. Real files arrive in M2.
+    // streaming mode.
     pub fn fileWritePositional(userdata: ?*anyopaque, file: Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) Io.File.WritePositionalError!usize {
-        _ = .{ userdata, header, data, splat, offset };
-        if (!is_stdio.file(file)) root.unsupported("fileWritePositional");
-        return error.Unseekable;
+        if (is_stdio.file(file)) return error.Unseekable;
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        const n = try fileWrite(h, handleOf(h, file.handle), offset, header, data, splat);
+        h.world.diskWait(.data);
+        return n;
     }
 
     pub fn fileReadPositional(userdata: ?*anyopaque, file: Io.File, data: []const []u8, offset: u64) Io.File.ReadPositionalError!usize {
-        _ = .{ userdata, data, offset };
-        if (!is_stdio.file(file)) root.unsupported("fileReadPositional");
-        return error.Unseekable;
+        if (is_stdio.file(file)) return error.Unseekable;
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        const n = try fileRead(h, handleOf(h, file.handle), offset, data);
+        h.world.diskWait(.data);
+        return n;
     }
 
     pub fn fileSeekBy(userdata: ?*anyopaque, file: Io.File, relative_offset: i64) Io.File.SeekError!void {
-        _ = .{ userdata, relative_offset };
-        if (!is_stdio.file(file)) root.unsupported("fileSeekBy");
-        return error.Unseekable;
+        if (is_stdio.file(file)) return error.Unseekable;
+        const x = handleOf(hostOf(userdata), file.handle);
+        const pos = @as(i128, x.pos) + relative_offset;
+        if (pos < 0) return error.Unseekable;
+        x.pos = @intCast(pos);
     }
 
     pub fn fileSeekTo(userdata: ?*anyopaque, file: Io.File, absolute_offset: u64) Io.File.SeekError!void {
-        _ = .{ userdata, absolute_offset };
-        if (!is_stdio.file(file)) root.unsupported("fileSeekTo");
-        return error.Unseekable;
+        if (is_stdio.file(file)) return error.Unseekable;
+        handleOf(hostOf(userdata), file.handle).pos = absolute_offset;
+    }
+
+    // Copying between files goes through read + write, which is what std does when an
+    // implementation has no sendfile.
+    pub fn fileWriteFileStreaming(userdata: ?*anyopaque, file: Io.File, header: []const u8, reader: *Io.File.Reader, limit: Io.Limit) Io.File.Writer.WriteFileError!usize {
+        _ = .{ userdata, file, header, reader, limit };
+        return error.Unimplemented;
+    }
+
+    pub fn fileWriteFilePositional(userdata: ?*anyopaque, file: Io.File, header: []const u8, reader: *Io.File.Reader, limit: Io.Limit, offset: u64) Io.File.WriteFilePositionalError!usize {
+        _ = .{ userdata, file, header, reader, limit, offset };
+        return error.Unimplemented;
+    }
+
+    pub fn fileStat(userdata: ?*anyopaque, file: Io.File) Io.File.StatError!Io.File.Stat {
+        if (is_stdio.file(file)) return stdio_stat;
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        return statOf(handleOf(h, file.handle).node);
+    }
+
+    pub fn fileLength(userdata: ?*anyopaque, file: Io.File) Io.File.LengthError!u64 {
+        if (is_stdio.file(file)) return error.Streaming;
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        return statOf(handleOf(h, file.handle).node).size;
+    }
+
+    pub fn fileClose(userdata: ?*anyopaque, files: []const Io.File) void {
+        const h = hostOf(userdata);
+        for (files) |f| {
+            if (is_stdio.file(f)) continue;
+            recordDisk(h, .close, handleOf(h, f.handle).node);
+            closeFd(h, f.handle);
+        }
+    }
+
+    pub fn fileSync(userdata: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
+        if (is_stdio.file(file)) return;
+        const h = hostOf(userdata);
+        const w = h.world;
+        try fsEnter(h);
+        const node = handleOf(h, file.handle).node;
+        w.diskWait(.sync);
+        if (diskFault(w, .sync_error)) {
+            h.disk.dropPending(node);
+            return error.InputOutput;
+        }
+        h.disk.sync(node);
+        recordDisk(h, .sync, node);
+    }
+
+    pub fn fileSetLength(userdata: ?*anyopaque, file: Io.File, length: u64) Io.File.SetLengthError!void {
+        if (is_stdio.file(file)) return error.NonResizable;
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        const x = handleOf(h, file.handle);
+        if (x.node.kind == .dir) return error.NonResizable;
+        if (!x.write) return error.AccessDenied;
+        if (diskFault(h.world, .write_error)) return error.InputOutput;
+        h.disk.setLength(x.node, length, fsNow(h));
+        recordDisk(h, .truncate, x.node);
+        h.world.diskWait(.meta);
+    }
+
+    pub fn fileLock(userdata: ?*anyopaque, file: Io.File, lock: Io.File.Lock) Io.File.LockError!void {
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        lockFd(h, file.handle, lock, false) catch |err| switch (err) {
+            error.WouldBlock => unreachable,
+            error.Canceled => return error.Canceled,
+        };
+    }
+
+    pub fn fileTryLock(userdata: ?*anyopaque, file: Io.File, lock: Io.File.Lock) Io.File.LockError!bool {
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        lockFd(h, file.handle, lock, true) catch |err| switch (err) {
+            error.WouldBlock => return false,
+            error.Canceled => return error.Canceled,
+        };
+        return true;
+    }
+
+    pub fn fileUnlock(userdata: ?*anyopaque, file: Io.File) void {
+        releaseLock(hostOf(userdata), file.handle);
+    }
+
+    pub fn fileDowngradeLock(userdata: ?*anyopaque, file: Io.File) Io.File.DowngradeLockError!void {
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        const x = handleOf(h, file.handle);
+        if (x.lock != .exclusive) return;
+        // Atomic, unlike unlock + lock: no other exclusive holder can get in between.
+        x.node.lock_exclusive = false;
+        x.node.lock_shared += 1;
+        x.lock = .shared;
+        x.node.lock_word +%= 1;
+        futexWake(h, &x.node.lock_word, std.math.maxInt(u32));
+    }
+
+    pub fn fileHardLink(userdata: ?*anyopaque, file: Io.File, new_dir: Io.Dir, new_sub_path: []const u8, options: Io.File.HardLinkOptions) Io.File.HardLinkError!void {
+        _ = options;
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        if (is_stdio.file(file)) return error.OperationUnsupported;
+        return linkNode(h, handleOf(h, file.handle).node, new_dir, new_sub_path);
+    }
+
+    pub fn dirHardLink(userdata: ?*anyopaque, old_dir: Io.Dir, old_sub_path: []const u8, new_dir: Io.Dir, new_sub_path: []const u8, options: Io.Dir.HardLinkOptions) Io.Dir.HardLinkError!void {
+        _ = options;
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        const node = try h.disk.lookup(dirNode(h, old_dir), old_sub_path);
+        return linkNode(h, node, new_dir, new_sub_path);
+    }
+
+    fn linkNode(h: *Host, node: *Disk.Node, new_dir: Io.Dir, new_sub_path: []const u8) Io.File.HardLinkError!void {
+        if (node.kind == .dir) return error.PermissionDenied;
+        const p = try h.disk.resolveParent(dirNode(h, new_dir), new_sub_path);
+        if (p.isDot() or Disk.find(p.dir, p.name) != null) return error.PathAlreadyExists;
+        if (diskFault(h.world, .no_space)) return error.NoSpaceLeft;
+        h.disk.link(p.dir, p.name, node, fsNow(h));
+        recordDisk(h, .link, node);
+        h.world.diskWait(.meta);
+    }
+
+    pub fn dirCreateDir(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, permissions: Io.Dir.Permissions) Io.Dir.CreateDirError!void {
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        const p = try h.disk.resolveParent(dirNode(h, dir), sub_path);
+        if (p.isDot() or Disk.find(p.dir, p.name) != null) return error.PathAlreadyExists;
+        if (diskFault(h.world, .no_space)) return error.NoSpaceLeft;
+        const n = h.disk.newNode(.dir, permissions, fsNow(h));
+        h.disk.link(p.dir, p.name, n, fsNow(h));
+        recordDisk(h, .mkdir, n);
+        h.world.diskWait(.meta);
+    }
+
+    pub fn dirCreateDirPath(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, permissions: Io.Dir.Permissions) Io.Dir.CreateDirPathError!Io.Dir.CreatePathStatus {
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        // Validates the whole path (length, NUL bytes) before creating anything.
+        _ = h.disk.resolveParent(dirNode(h, dir), sub_path) catch |err| switch (err) {
+            error.FileNotFound => {}, // a missing parent is what this op creates
+            else => |e| return e,
+        };
+        var cur = if (sub_path[0] == '/') h.disk.root else dirNode(h, dir);
+        if (cur.kind != .dir) return error.NotDir;
+        var status: Io.Dir.CreatePathStatus = .existed;
+        var it = std.mem.tokenizeScalar(u8, sub_path, '/');
+        while (it.next()) |c| {
+            if (std.mem.eql(u8, c, ".")) continue;
+            if (std.mem.eql(u8, c, "..")) {
+                cur = cur.parent orelse h.disk.root;
+                status = .existed;
+                continue;
+            }
+            if (Disk.find(cur, c)) |n| {
+                if (n.kind != .dir) return error.NotDir;
+                cur = n;
+                status = .existed;
+                continue;
+            }
+            if (diskFault(h.world, .no_space)) return error.NoSpaceLeft;
+            const n = h.disk.newNode(.dir, permissions, fsNow(h));
+            h.disk.link(cur, c, n, fsNow(h));
+            recordDisk(h, .mkdir, n);
+            h.world.diskWait(.meta);
+            cur = n;
+            status = .created;
+        }
+        return status;
+    }
+
+    pub fn dirCreateDirPathOpen(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, permissions: Io.Dir.Permissions, options: Io.Dir.OpenOptions) Io.Dir.CreateDirPathOpenError!Io.Dir {
+        _ = try dirCreateDirPath(userdata, dir, sub_path, permissions);
+        return dirOpenDir(userdata, dir, sub_path, options);
+    }
+
+    pub fn dirOpenDir(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+        _ = options;
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        const n = try h.disk.lookup(dirNode(h, dir), sub_path);
+        if (n.kind != .dir) return error.NotDir;
+        const fd = openFd(h, .{ .node = n, .read = true, .write = false });
+        recordDisk(h, .open, n);
+        h.world.diskWait(.none);
+        return .{ .handle = fd };
+    }
+
+    pub fn dirStat(userdata: ?*anyopaque, dir: Io.Dir) Io.Dir.StatError!Io.Dir.Stat {
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        return statOf(dirNode(h, dir));
+    }
+
+    pub fn dirStatFile(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+        _ = options;
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        return statOf(try h.disk.lookup(dirNode(h, dir), sub_path));
+    }
+
+    pub fn dirAccess(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, options: Io.Dir.AccessOptions) Io.Dir.AccessError!void {
+        _ = options;
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        _ = h.disk.lookup(dirNode(h, dir), sub_path) catch |err| switch (err) {
+            error.NotDir => return error.FileNotFound, // as Threaded maps ENOTDIR
+            else => |e| return e,
+        };
+    }
+
+    pub fn dirCreateFile(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, options: Io.Dir.CreateFileOptions) Io.File.OpenError!Io.File {
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        const p = try h.disk.resolveParent(dirNode(h, dir), sub_path);
+        if (p.isDot() or p.trailing_slash) return error.IsDir;
+        var created = false;
+        const n = if (Disk.find(p.dir, p.name)) |n| blk: {
+            if (options.exclusive) return error.PathAlreadyExists;
+            if (n.kind == .dir) return error.IsDir;
+            break :blk n;
+        } else blk: {
+            if (diskFault(h.world, .no_space)) return error.NoSpaceLeft;
+            const n = h.disk.newNode(.file, options.permissions, fsNow(h));
+            h.disk.link(p.dir, p.name, n, fsNow(h));
+            created = true;
+            break :blk n;
+        };
+        if (!created and options.truncate and n.data.items.len > 0) h.disk.setLength(n, 0, fsNow(h));
+        const fd = openFd(h, .{ .node = n, .read = options.read, .write = true });
+        errdefer closeFd(h, fd);
+        if (options.lock != .none) try lockFd(h, fd, options.lock, options.lock_nonblocking);
+        recordDisk(h, .create, n);
+        h.world.diskWait(if (created) .meta else .none);
+        return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    }
+
+    pub fn dirOpenFile(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        const n = try h.disk.lookup(dirNode(h, dir), sub_path);
+        if (n.kind == .dir and (!options.allow_directory or options.isWrite())) return error.IsDir;
+        const fd = openFd(h, .{
+            .node = n,
+            .read = options.isRead() and !options.path_only,
+            .write = options.isWrite() and !options.path_only,
+        });
+        errdefer closeFd(h, fd);
+        if (options.lock != .none) try lockFd(h, fd, options.lock, options.lock_nonblocking);
+        recordDisk(h, .open, n);
+        h.world.diskWait(.none);
+        return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    }
+
+    pub fn dirCreateFileAtomic(userdata: ?*anyopaque, dir: Io.Dir, dest_path: []const u8, options: Io.Dir.CreateFileAtomicOptions) Io.Dir.CreateFileAtomicError!Io.File.Atomic {
+        // Same steps as `Io.Threaded` without O_TMPFILE: a randomly named file next to the
+        // destination, renamed (or linked) into place later.
+        const h = hostOf(userdata);
+        const hio = h.io();
+        if (Io.Dir.path.dirname(dest_path)) |dirname| {
+            const new_dir = if (options.make_path)
+                dir.createDirPathOpen(hio, dirname, .{}) catch |err| switch (err) {
+                    error.IsDir,
+                    error.Streaming,
+                    error.DiskQuota,
+                    error.PathAlreadyExists,
+                    error.LinkQuotaExceeded,
+                    error.PipeBusy,
+                    error.FileTooBig,
+                    error.FileLocksUnsupported,
+                    error.DeviceBusy,
+                    => return error.Unexpected,
+                    else => |e| return e,
+                }
+            else
+                try dir.openDir(hio, dirname, .{});
+            return atomicFileInit(hio, Io.Dir.path.basename(dest_path), options.permissions, new_dir, true);
+        }
+        return atomicFileInit(hio, dest_path, options.permissions, dir, false);
+    }
+
+    fn atomicFileInit(hio: Io, dest_basename: []const u8, permissions: Io.File.Permissions, dir: Io.Dir, close_dir_on_deinit: bool) Io.Dir.CreateFileAtomicError!Io.File.Atomic {
+        while (true) {
+            var random_integer: u64 = undefined;
+            hio.random(std.mem.asBytes(&random_integer));
+            const tmp_sub_path = std.fmt.hex(random_integer);
+            const file = dir.createFile(hio, &tmp_sub_path, .{ .permissions = permissions, .exclusive = true }) catch |err| switch (err) {
+                error.PathAlreadyExists, error.DeviceBusy, error.FileBusy => continue,
+                error.IsDir, error.FileTooBig, error.FileLocksUnsupported, error.PipeBusy => return error.Unexpected,
+                else => |e| return e,
+            };
+            return .{
+                .file = file,
+                .file_basename_hex = random_integer,
+                .dest_sub_path = dest_basename,
+                .file_open = true,
+                .file_exists = true,
+                .close_dir_on_deinit = close_dir_on_deinit,
+                .dir = dir,
+            };
+        }
+    }
+
+    pub fn dirClose(userdata: ?*anyopaque, dirs: []const Io.Dir) void {
+        const h = hostOf(userdata);
+        for (dirs) |d| {
+            if (d.handle == std.posix.AT.FDCWD) std.debug.panic("norn: closing Dir.cwd() is illegal (host {s})", .{h.name});
+            recordDisk(h, .close, handleOf(h, d.handle).node);
+            closeFd(h, d.handle);
+        }
+    }
+
+    pub fn dirRead(userdata: ?*anyopaque, r: *Io.Dir.Reader, buffer: []Io.Dir.Entry) Io.Dir.Reader.Error!usize {
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        switch (r.state) {
+            .reset => {
+                r.index = 0;
+                r.state = .reading;
+            },
+            .reading => {},
+            .finished => return 0,
+        }
+        const entries = dirNode(h, r.dir).entries.items;
+        // Names are copied into the reader's buffer: they must stay valid until the next
+        // call even if the directory changes. `r.index` is the position in the sorted
+        // entries, so entries added or removed meanwhile may be skipped or seen twice,
+        // which POSIX allows.
+        var used: usize = 0;
+        var n: usize = 0;
+        while (n < buffer.len and r.index < entries.len) {
+            const e = entries[r.index];
+            if (used + e.name.len > r.buffer.len) break;
+            const name = r.buffer[used..][0..e.name.len];
+            @memcpy(name, e.name);
+            buffer[n] = .{ .name = name, .kind = kindOf(e.node), .inode = e.node.ino };
+            used += e.name.len;
+            n += 1;
+            r.index += 1;
+        }
+        if (r.index >= entries.len) r.state = .finished;
+        h.world.diskWait(.none);
+        return n;
+    }
+
+    pub fn dirDeleteFile(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8) Io.Dir.DeleteFileError!void {
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        const p = try h.disk.resolveParent(dirNode(h, dir), sub_path);
+        if (p.isDot()) return error.IsDir;
+        const n = Disk.find(p.dir, p.name) orelse return error.FileNotFound;
+        if (n.kind == .dir) return error.IsDir;
+        if (p.trailing_slash) return error.NotDir;
+        h.disk.unlink(p.dir, p.name, fsNow(h));
+        recordDisk(h, .unlink, n);
+        h.world.diskWait(.meta);
+    }
+
+    pub fn dirDeleteDir(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8) Io.Dir.DeleteDirError!void {
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        const p = try h.disk.resolveParent(dirNode(h, dir), sub_path);
+        if (std.mem.eql(u8, p.name, ".")) return error.BadPathName; // EINVAL
+        if (std.mem.eql(u8, p.name, "..")) return error.DirNotEmpty; // ENOTEMPTY
+        const n = Disk.find(p.dir, p.name) orelse return error.FileNotFound;
+        if (n.kind != .dir) return error.NotDir;
+        if (n.entries.items.len > 0) return error.DirNotEmpty;
+        h.disk.unlink(p.dir, p.name, fsNow(h));
+        recordDisk(h, .rmdir, n);
+        h.world.diskWait(.meta);
+    }
+
+    pub fn dirRename(userdata: ?*anyopaque, old_dir: Io.Dir, old_sub_path: []const u8, new_dir: Io.Dir, new_sub_path: []const u8) Io.Dir.RenameError!void {
+        return renameImpl(hostOf(userdata), old_dir, old_sub_path, new_dir, new_sub_path, false) catch |err| switch (err) {
+            error.PathAlreadyExists, error.OperationUnsupported => unreachable,
+            else => |e| return e,
+        };
+    }
+
+    pub fn dirRenamePreserve(userdata: ?*anyopaque, old_dir: Io.Dir, old_sub_path: []const u8, new_dir: Io.Dir, new_sub_path: []const u8) Io.Dir.RenamePreserveError!void {
+        return renameImpl(hostOf(userdata), old_dir, old_sub_path, new_dir, new_sub_path, true);
+    }
+
+    fn renameImpl(h: *Host, old_dir: Io.Dir, old_sub_path: []const u8, new_dir: Io.Dir, new_sub_path: []const u8, preserve: bool) Io.Dir.RenamePreserveError!void {
+        try fsEnter(h);
+        const op = try h.disk.resolveParent(dirNode(h, old_dir), old_sub_path);
+        const np = try h.disk.resolveParent(dirNode(h, new_dir), new_sub_path);
+        if (op.isDot() or np.isDot()) return error.BadPathName;
+        const src = Disk.find(op.dir, op.name) orelse return error.FileNotFound;
+        if ((op.trailing_slash or np.trailing_slash) and src.kind != .dir) return error.NotDir;
+        const dst = Disk.find(np.dir, np.name);
+        if (preserve and dst != null) return error.PathAlreadyExists;
+        if (dst == src) return;
+        if (dst) |d| switch (src.kind) {
+            .dir => {
+                if (d.kind != .dir) return error.NotDir;
+                if (d.entries.items.len > 0) return error.DirNotEmpty;
+            },
+            .file => if (d.kind == .dir) return error.IsDir,
+        };
+        if (src.kind == .dir and Disk.isWithin(np.dir, src)) return error.BadPathName; // EINVAL
+        if (diskFault(h.world, .no_space)) return error.NoSpaceLeft;
+        h.disk.rename(op.dir, op.name, np.dir, np.name, fsNow(h));
+        recordDisk(h, .rename, src);
+        h.world.diskWait(.meta);
+    }
+
+    pub fn processCurrentPath(userdata: ?*anyopaque, buffer: []u8) std.process.CurrentPathError!usize {
+        const h = hostOf(userdata);
+        if (h.cwd != h.disk.root and h.cwd.nlink == 0) return error.CurrentDirUnlinked;
+        var buf: [Disk.max_path_bytes]u8 = undefined;
+        const path = h.disk.dirPath(h.cwd, &buf) catch return error.NameTooLong;
+        if (path.len > buffer.len) return error.NameTooLong;
+        @memcpy(buffer[0..path.len], path);
+        return path.len;
+    }
+
+    pub fn processSetCurrentDir(userdata: ?*anyopaque, dir: Io.Dir) std.process.SetCurrentDirError!void {
+        const h = hostOf(userdata);
+        const n = dirNode(h, dir);
+        if (n.kind != .dir) return error.NotDir;
+        h.cwd = n;
+    }
+
+    pub fn processSetCurrentPath(userdata: ?*anyopaque, path: []const u8) std.process.SetCurrentPathError!void {
+        const h = hostOf(userdata);
+        try fsEnter(h);
+        const n = try h.disk.lookup(h.cwd, path);
+        if (n.kind != .dir) return error.NotDir;
+        h.cwd = n;
     }
 };
 

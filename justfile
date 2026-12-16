@@ -33,13 +33,23 @@ test-all: check-zig
 determinism n=seeds: check-zig
     zig build sim -- --self-test --seeds {{n}}
 
-# run the simulation runner over many seeds
-sim n=seeds: check-zig
-    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}}
+# determinism self-test of every workload
+determinism-all n=seeds: check-zig
+    zig build sim -- --self-test --seeds {{n}} --workload bank
+    zig build sim -- --self-test --seeds {{n}} --workload log
+
+# run a simulation workload (bank, log) over many seeds
+sim n=seeds workload="bank": check-zig
+    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload {{workload}}
+
+# norn must find each workload's planted bug (--buggy)
+find-bugs n=seeds: check-zig
+    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload bank --buggy --expect-failure
+    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload log --buggy --expect-failure
 
 # swarm mode: random fault mix per seed
-swarm n=seeds: check-zig
-    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --faults swarm
+swarm n=seeds workload="log": check-zig
+    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload {{workload}} --faults swarm --self-test
 
 # replay one seed with full trace
 replay seed: check-zig
@@ -60,7 +70,7 @@ docs: check-zig
     zig build docs
 
 # everything CI runs
-ci: fmt-check test-all (determinism "200") (sim "200")
+ci: fmt-check test-all (determinism-all "200") (sim "200" "bank") (sim "200" "log") (find-bugs "200") (swarm "200" "log")
 
 clean:
     rm -rf .zig-cache zig-out trace-*.log

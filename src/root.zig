@@ -78,4 +78,6 @@ test {
     _ = @import("Trace.zig");
     _ = World;
     _ = @import("tests.zig");
+    _ = @import("Disk.zig");
+    _ = @import("disk_tests.zig");
 }

@@ -8,52 +8,9 @@ const testing = std.testing;
 const World = @import("World.zig");
 const root = @import("root.zig");
 
-const determinism_seeds = 200;
-
-const SeedEffect = enum {
-    /// Concurrent scenario: different seeds must give different schedules.
-    must_vary,
-    /// Single-task scenario: there is nothing to schedule, so the trace may not vary.
-    may_be_constant,
-};
-
-/// Runs `scenario` for `n` seeds, twice each. Same seed must give the same trace hash.
-fn expectDeterministic(
-    comptime scenario: fn (*World) anyerror!void,
-    hosts: []const []const u8,
-    n: u32,
-    effect: SeedEffect,
-) !void {
-    const seeds: root.Seeds = .{};
-    var distinct = false;
-    var first_hash: ?u64 = null;
-    for (0..n) |i| {
-        const s = seeds.get(@intCast(i));
-        const a = try runOnce(scenario, hosts, s);
-        const b = try runOnce(scenario, hosts, s);
-        if (a != b) {
-            std.debug.print("seed 0x{x}: trace hash {x} vs {x}\n", .{ s, a, b });
-            return error.NotDeterministic;
-        }
-        if (first_hash) |h| {
-            if (h != a) distinct = true;
-        } else first_hash = a;
-    }
-    if (effect == .must_vary and n > 1 and !distinct) return error.SeedHasNoEffect;
-}
-
-fn runOnce(comptime scenario: fn (*World) anyerror!void, hosts: []const []const u8, s: u64) !u64 {
-    const w = try World.init(testing.allocator, .{ .seed = s, .hosts = hosts });
-    defer w.deinit();
-    scenario(w) catch |err| {
-        var buf: [4096]u8 = undefined;
-        var fw: Io.Writer = .fixed(&buf);
-        w.writeReport(&fw) catch {};
-        std.debug.print("seed 0x{x}: {t}\n{s}\n", .{ s, err, fw.buffered() });
-        return err;
-    };
-    return w.traceHash();
-}
+const harness = @import("test_harness.zig");
+const expectDeterministic = harness.expectDeterministic;
+const determinism_seeds = harness.determinism_seeds;
 
 const one_host: []const []const u8 = &.{"a"};
 
@@ -84,7 +41,7 @@ const AsyncAwait = struct {
 };
 
 test "async/await returns results" {
-    _ = try runOnce(AsyncAwait.scenario, one_host, 1);
+    _ = try harness.runOnce(AsyncAwait.scenario, one_host, 1, .none);
     try expectDeterministic(AsyncAwait.scenario, one_host, determinism_seeds, .must_vary);
 }
 
@@ -106,7 +63,7 @@ const VirtualTime = struct {
 };
 
 test "sleep advances virtual time exactly and instantly" {
-    _ = try runOnce(VirtualTime.scenario, one_host, 7);
+    _ = try harness.runOnce(VirtualTime.scenario, one_host, 7, .none);
     try testing.expectEqual(@as(i96, 1800 * std.time.ns_per_s), VirtualTime.observed.nanoseconds);
     try expectDeterministic(VirtualTime.scenario, one_host, determinism_seeds, .may_be_constant);
 }
@@ -160,7 +117,7 @@ const Counter = struct {
 test "mutex keeps a read-modify-write atomic across scheduling points" {
     Counter.use_mutex = true;
     for (0..50) |i| {
-        _ = try runOnce(Counter.scenario, one_host, root.Seeds.get(.{}, @intCast(i)));
+        _ = try harness.runOnce(Counter.scenario, one_host, root.Seeds.get(.{}, @intCast(i)), .none);
         try testing.expectEqual(@as(u32, 20), Counter.value);
     }
     try expectDeterministic(Counter.scenario, one_host, determinism_seeds, .must_vary);
@@ -171,7 +128,7 @@ test "without the mutex, some seeds lose updates (interleavings are explored)" {
     defer Counter.use_mutex = true;
     var lost: u32 = 0;
     for (0..50) |i| {
-        _ = try runOnce(Counter.scenario, one_host, root.Seeds.get(.{}, @intCast(i)));
+        _ = try harness.runOnce(Counter.scenario, one_host, root.Seeds.get(.{}, @intCast(i)), .none);
         if (Counter.value != 20) lost += 1;
     }
     try testing.expect(lost > 0);
@@ -220,7 +177,7 @@ const ProducerConsumer = struct {
 
 test "queue delivers every item in order" {
     for (0..20) |i| {
-        _ = try runOnce(ProducerConsumer.scenario, one_host, root.Seeds.get(.{}, @intCast(i)));
+        _ = try harness.runOnce(ProducerConsumer.scenario, one_host, root.Seeds.get(.{}, @intCast(i)), .none);
         try testing.expectEqual(@as(usize, 32), ProducerConsumer.count);
         for (ProducerConsumer.received, 0..) |v, k| try testing.expectEqual(@as(u32, @intCast(k)), v);
     }
@@ -266,7 +223,7 @@ const Cancelation = struct {
 };
 
 test "cancel interrupts a blocked task; protection defers it" {
-    _ = try runOnce(Cancelation.scenario, one_host, 3);
+    _ = try harness.runOnce(Cancelation.scenario, one_host, 3, .none);
     try testing.expectEqual(@as(?anyerror, error.Canceled), Cancelation.result);
     try testing.expect(Cancelation.after_cancel_ok);
     try expectDeterministic(Cancelation.scenario, one_host, determinism_seeds, .must_vary);
@@ -304,7 +261,7 @@ const GroupCancel = struct {
 };
 
 test "group cancel stops the remaining members and waits for them" {
-    _ = try runOnce(GroupCancel.scenario, one_host, 9);
+    _ = try harness.runOnce(GroupCancel.scenario, one_host, 9, .none);
     try testing.expectEqual(@as(u32, 2), GroupCancel.finished);
     try testing.expectEqual(@as(u32, 1), GroupCancel.canceled);
     try expectDeterministic(GroupCancel.scenario, one_host, determinism_seeds, .must_vary);
@@ -333,7 +290,7 @@ const EventTimeout = struct {
 };
 
 test "timeouts fire in virtual time" {
-    _ = try runOnce(EventTimeout.scenario, one_host, 11);
+    _ = try harness.runOnce(EventTimeout.scenario, one_host, 11, .none);
     try testing.expectEqual(@as(?anyerror, error.Timeout), EventTimeout.outcome);
     try expectDeterministic(EventTimeout.scenario, one_host, determinism_seeds, .may_be_constant);
 }
@@ -433,11 +390,11 @@ const RandomBytes = struct {
 };
 
 test "randomness is seeded" {
-    _ = try runOnce(RandomBytes.scenario, one_host, 21);
+    _ = try harness.runOnce(RandomBytes.scenario, one_host, 21, .none);
     const first = RandomBytes.bytes;
-    _ = try runOnce(RandomBytes.scenario, one_host, 21);
+    _ = try harness.runOnce(RandomBytes.scenario, one_host, 21, .none);
     try testing.expectEqualSlices(u8, &first, &RandomBytes.bytes);
-    _ = try runOnce(RandomBytes.scenario, one_host, 22);
+    _ = try harness.runOnce(RandomBytes.scenario, one_host, 22, .none);
     try testing.expect(!std.mem.eql(u8, &first, &RandomBytes.bytes));
 }
 
@@ -528,7 +485,7 @@ const SelectRace = struct {
 };
 
 test "select returns the first result and cancels the rest" {
-    _ = try runOnce(SelectRace.scenario, one_host, 4);
+    _ = try harness.runOnce(SelectRace.scenario, one_host, 4, .none);
     try testing.expectEqual(@as(?u8, 1), SelectRace.winner);
     try testing.expect(SelectRace.loser_canceled);
     try expectDeterministic(SelectRace.scenario, one_host, determinism_seeds, .must_vary);

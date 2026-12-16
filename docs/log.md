@@ -102,3 +102,69 @@ Open questions (for the owner), adding to the M0 list:
    test binary's root would need `pub const panic = norn.panic` (an opt-in hook). Add it?
 8. `RunOptions.gpa` is required, because there is no global allocator. Fine?
 9. `Faults.swarm` is accepted but has nothing to inject until M2/M3.
+
+## 2026-12-16: M2, disk model, crash and restart
+
+What:
+
+- `src/Disk.zig`: a per-host in-memory file system with a crash model. Each node keeps a
+  current state, a durable state and a log of changes since its last fsync. A crash keeps
+  the durable state plus a random prefix of each log, with the last write possibly torn
+  at a sector boundary. Then it collects unreachable nodes, as fsck would. The rules
+  that follow are spelled out and tested in that file:
+  - a file and its directory entry need separate fsyncs;
+  - a rename is atomic within one directory, not across two;
+  - writes to one file persist in order;
+  - a failed fsync loses its changes for good.
+- `src/World.zig`: the 36 file and directory ops (every M2 row of `io-ops.md`, plus
+  `dirHardLink`).
+  - fd tables are per host and reuse the lowest free slot.
+  - flock is built on the existing futex wait.
+  - Streaming and positional I/O work, so `File.Reader`/`File.Writer` work too.
+  - `File.Atomic` works, done the same way as `Threaded` without `O_TMPFILE`.
+  - Each host has its own cwd.
+  - Disk latency is in virtual time.
+  - `.swarm` adds disk faults: errors, short reads and writes, bit flips, fsync errors,
+    a full disk, a slow disk.
+- `World.crash` / `World.restart`: tasks of the host stop without unwinding, its handles
+  and locks go away, the disk keeps what the model allows.
+- The M2 demo is `zig build sim -- --workload log`: a log replaced by write + rename on
+  every append, crashed at a seed-dependent time, and checked after restart. With
+  `--buggy` (no fsyncs) norn finds `AckedRecordLost` on the first seed. The correct
+  version passes 1000 seeds twice, with and without swarm faults.
+  - The bank workload moved to `src/sim/bank.zig` unchanged; its digest is the same as
+    in M1.
+  - `--expect-failure` lets CI check that the planted bugs are still found.
+- Tests: 44 in all. The M2 ones run plain `std.Io.Dir`/`File` code; the shared
+  determinism helper moved to `src/test_harness.zig`. Two of the tests show that half a
+  fix (fsync only the file, or only the directory) is still caught.
+
+What was hard:
+
+- Choosing the crash model. A single global journal would be closer to ext4, but it
+  makes per-directory fsync meaningless and hides real portability bugs. Per-node logs
+  are simple, strict and still produce only states a real POSIX file system can
+  produce. One exception needed fsck-like repair: a directory moved between two
+  directories can come back with two names, and the second one is dropped.
+- fsyncgate. If fsync made the current state durable, a failed fsync followed by a
+  successful one would quietly persist the lost data. fsync replays the log instead, so
+  dropped changes never reach the durable state.
+- The fd table moves when it grows. A task blocked in flock must look its handle up
+  again after every wake, not hold a pointer.
+- A latent M1 use-after-free, found by reading the code while writing `crash`. A timer
+  left behind by a canceled sleep kept a pointer to its task after the task was freed.
+  The scheduler then read the freed task to decide the timer was stale. It never caused
+  a failure, but crash frees tasks in bulk and would have made it likely. Destroying a
+  task now removes its timers.
+- Keeping M1 hashes stable: new trace kinds go at the end of the enum, and fault and
+  crash randomness comes from a new stream drawn after everything M1 drew.
+
+Open questions (for the owner), adding to the list:
+
+10. The crash model is strict POSIX (directory fsync needed even for a new file). Should
+    a host be able to opt into ext4-like leniency, to match a known production setup?
+11. Crashes are only explicit (`world.crash`). Should `.swarm` also crash hosts at random
+    times, with a registered restart entry point? That needs an API for "what restart
+    runs", probably with the per-host `main` question (1).
+12. No disk size limit yet: `NoSpaceLeft` only comes from swarm faults. Add a per-host
+    capacity to `Config`?
