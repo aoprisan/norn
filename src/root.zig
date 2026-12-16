@@ -105,4 +105,5 @@ test {
     _ = @import("runner_tests.zig");
     _ = @import("clock_tests.zig");
     _ = @import("udp_tests.zig");
+    _ = @import("main_tests.zig");
 }

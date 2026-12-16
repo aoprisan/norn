@@ -1,5 +1,5 @@
-//! The simulation runner. Until programs can be started unchanged (see
-//! `docs/main-entry.md`), it runs built-in workloads:
+//! The simulation runner. It runs built-in workloads (`http` starts its programs
+//! unchanged with `World.spawnMain`, see `docs/main-entry.md`):
 //!
 //!   bank   (M1) worker pool, queue, mutex, timeouts over three hosts   src/sim/bank.zig
 //!   log    (M2) a file replaced by write + rename, crashed and restarted  src/sim/log.zig
@@ -7,6 +7,8 @@
 //!               and a server crash
 //!   kv     (M5) a Raft-replicated key-value store (examples/kv) under a   src/sim/kvstore.zig
 //!               nemesis; every read checked for linearizability
+//!   http   (0.1) an HTTP/1.1 order service on std.http, started with     src/sim/http.zig
+//!               spawnMain; idempotent retries through partitions
 //!
 //! Seeds:
 //!   --seeds N            run N seeds (default 100), from the default first seed
@@ -38,9 +40,10 @@ const norn = @import("norn");
 const bank = @import("bank.zig");
 const log = @import("log.zig");
 const echo = @import("echo.zig");
+const http = @import("http.zig");
 const kvstore = @import("kvstore.zig");
 
-pub const Workload = enum { bank, log, echo, kv };
+pub const Workload = enum { bank, log, echo, kv, http };
 
 const Options = struct {
     workload: Workload = .bank,
@@ -61,7 +64,7 @@ const Options = struct {
 };
 
 const usage_text =
-    \\usage: norn-sim [--workload bank|log|echo|kv] [--seeds N] [--random] [--seed X]
+    \\usage: norn-sim [--workload bank|log|echo|kv|http] [--seeds N] [--random] [--seed X]
     \\                [--faults none|swarm] [--clock-skew] [--fault-kinds A,B] [--no-shrink] [--buggy] [--bug NAME] [--self-test] [--expect-failure]
     \\                [--trace PATH] [--keep-going] [--verbose]
     \\NORN_SEED=X in the environment is the same as --seed X.
@@ -210,6 +213,7 @@ fn WorkloadOf(comptime wl: Workload) type {
         .log => log,
         .echo => echo,
         .kv => kvstore,
+        .http => http,
     };
 }
 

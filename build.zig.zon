@@ -1,7 +1,15 @@
 .{
     .name = .norn,
-    .version = "0.0.1",
+    .version = "0.1.0",
     .minimum_zig_version = "0.17.1",
-    .paths = .{""},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "examples",
+        "README.md",
+        "CHANGELOG.md",
+        "LICENSE",
+    },
     .fingerprint = 0xe35841ad1a0a7ab,
 }

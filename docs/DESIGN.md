@@ -199,11 +199,27 @@ pub const World = struct {
     pub fn restart(w: *World, host: []const u8, comptime f: anytype, args: anytype) RestartError!void; // { OutOfMemory, UnknownHost, HostUp }
     pub fn heal(w: *World) void;    // stop all faults (for liveness checks)
 
+    // An unchanged `main` as a process on a host (0.1.0). `main` may take nothing,
+    // `std.process.Init.Minimal` or `std.process.Init`, and return void, !void,
+    // noreturn, u8 or !u8, as start.zig accepts.
+    pub fn spawnMain(w: *World, host: []const u8, comptime main: anytype, opts: MainOptions) SpawnMainError!void;
+    // { OutOfMemory, UnknownHost, HostDown, MainRunning }
+    pub fn restartMain(w: *World, host: []const u8, comptime main: anytype, opts: MainOptions) RestartError!void;
+    pub fn exitCode(w: *World, host: []const u8) ?u8; // null while running, after a crash, or never started
+
     pub fn now(w: *World) Timestamp;    // virtual time; there is no `Instant` in 0.17
     pub fn seed(w: *World) u64;
     pub fn traceHash(w: *World) u64;    // equal hashes = equal runs
     pub fn writeReport(w: *World, out: *std.Io.Writer) !void; // seed, step, time, tasks, last events
     pub fn activeFaults(w: *const World) FaultKinds; // M6: kinds in this seed's swarm mix
+};
+
+pub const MainOptions = struct {
+    args: []const []const u8 = &.{},  // argv; empty means { host name }
+    env: []const EnvVar = &.{},       // the whole environment: nothing is inherited
+    on_error: OnError = .fail,        // .fail: the run fails (TaskFailed); .exit: "error: Name" on stderr, exit 1
+    pub const EnvVar = struct { name: []const u8, value: []const u8 };
+    pub const OnError = enum { fail, exit };
 };
 
 pub const RunOptions = struct {
@@ -255,9 +271,15 @@ Notes on the sketch, checked against Zig 0.17.1 (M0):
   real `Io` and prints the seed. `seed = 0` in `Config` still means `default_seed`, so
   a run never starts from an unprinted seed.
 - `spawn`/`restart` take `comptime f` + `args`, like `Io.async`. To run an unchanged
-  program, the common case is `f = app.main` with a per-host `std.process.Init` built by
-  norn (args, env, gpa, arena, `io`). How to pass per-host args/env is still open; see
-  `docs/main-entry.md`.
+  program, use `spawnMain(host, app.main, .{ .args = ..., .env = ... })` (0.1.0): norn
+  builds the `std.process.Init` (args, environ block and map, gpa, arena, the host's
+  `io`) and calls `main` in a task. Everything the process starts (`io.async`,
+  `io.concurrent`, groups), opens (files, sockets) and allocates through `init.gpa` or
+  `init.arena` belongs to it. When `main` returns, its other tasks stop, its handles
+  close, its memory is freed and an `exit` event with the code goes into the trace.
+  One `main` per host at a time. `crash` ends the process without an exit code;
+  `restartMain` starts it again on the surviving disk. See `docs/main-entry.md` for
+  what escapes `init`.
 - Programs that start their own tasks do it with `io.async` / `io.concurrent` /
   `Group`; those become fibers of the calling host automatically. `World.spawn` is only
   for the scenario.
@@ -291,6 +313,7 @@ Not done: lower fault rates, shorter runs.
 | M4 | Runner: many seeds, swarm, report, replay command, `--trace`    | `zig build sim -- --seeds N` and `--seed X` | done (2026-12-16): both work for every workload, plus `NORN_SEED`, `--random`, `--keep-going`, `--trace PATH` (full decoded trace, re-run of the first failure checked against its hash); `norn.run` honours `NORN_SEED` |
 | M5 | Launch demo: small replicated KV store with a real bug found by norn | Blog post draft + recorded run | done (2026-12-16): `examples/kv` (Raft, runs for real too); `zig build demo -- --buggy` finds the stale-read bug (leader serves reads locally, as etcd and Consul did in 2014) on the 4th seed; correct version passes 1000 seeds with and without swarm faults; `docs/blog-draft.md`, `docs/demo-run.md` |
 | M6 | Shrinking, macOS, UDP, per-host clock skew                      | After launch | done (2026-12-16): `--clock-skew`; datagram sockets (`bind`, `send`, `receive`); the runner shrinks a failure to the fault kinds it needs (`--fault-kinds`, `--no-shrink`); builds for aarch64-macos and x86_64-macos (untested at runtime there); three aarch64 fiber bugs found and fixed under qemu, where all tests pass in every mode and digests match x86_64. All M1–M5 digests unchanged |
+| 0.1 | Usable from bifrost: package, unchanged `main`, an HTTP server on `std.http` | A separate project depends on norn; `spawnMain` public; workload `http` passes, finds its planted bug, replays | done (2026-12-16): consumer project with `.path` and `zig fetch --save`; `spawnMain`/`restartMain`/`exitCode`; `zig build sim -- --workload http` (1000 seeds pass, also under swarm faults and clock skew); `--buggy` (apply before recording the idempotency key) fails on the 2nd seed with `DoubleApply`. No new `Io` op was needed. All earlier digests unchanged |
 
 ## 5. Open questions
 
