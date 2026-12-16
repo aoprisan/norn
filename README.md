@@ -214,4 +214,4 @@ stale read happens. [docs/blog-draft.md](docs/blog-draft.md) is the launch post 
 
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).

@@ -9,6 +9,7 @@
         "examples",
         "README.md",
         "CHANGELOG.md",
+        "LICENSE",
     },
     .fingerprint = 0xe35841ad1a0a7ab,
 }
