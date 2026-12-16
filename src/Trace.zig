@@ -27,6 +27,9 @@ pub const Kind = enum(u8) {
     crash,
     restart,
     fault,
+    net,
+    partition,
+    heal,
 };
 
 pub const Event = struct {

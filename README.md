@@ -22,8 +22,8 @@ seed 0x3c6ef372fe94f82b ... FAIL: assertion "replica logs agree" (step 48211, t=
 replay: zig build sim -- --seed 0x3c6ef372fe94f82b --trace
 ```
 
-> Status: M1 (scheduler, virtual time) and M2 (disk, crash and restart) are done; the
-> network model is next. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
+> Status: M1 (scheduler, virtual time), M2 (disk, crash and restart) and M3 (TCP-like
+> network, partitions) are done; the runner (M4) is next. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
 
 ## Why
 

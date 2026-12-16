@@ -168,3 +168,74 @@ Open questions (for the owner), adding to the list:
     runs", probably with the per-host `main` question (1).
 12. No disk size limit yet: `NoSpaceLeft` only comes from swarm faults. Add a per-host
     capacity to `Config`?
+
+## 2026-12-16: M3, network model and partitions
+
+What:
+
+- `src/Net.zig`: TCP-like streams between hosts.
+  - Each direction of a connection is an in-order segment queue. One-way latency is
+    50-500µs per world, plus jitter.
+  - A 64KiB window gives writers backpressure.
+  - Partitions and down hosts hold segments. Retransmission backs off from 200ms to
+    3s, and the sender gives up after 15s with `ConnectionTimedOut`.
+  - A crashed host's connections die silently; after it restarts, it answers them
+    with a reset.
+  - Closing with unread data resets the connection, as on Linux.
+  - Swarm adds resets, short writes, split segments, latency spikes and "weather"
+    (one host cut off for a while).
+- `World.zig`:
+  - The std ops: listen, accept, connect, socketpair, close, shutdown, lookup, and
+    `operate` for `net_read`/`net_write`.
+  - The three `Batch` ops, so `operateTimeout` works.
+  - Sockets share the fd table with files.
+  - A blocked socket op waits on a per-host futex word that the model bumps on every
+    change.
+  - `world.partition(a, b)` and `world.heal()` are new.
+- The M3 demo is `zig build sim -- --workload echo`.
+  - Two clients stream 100 numbered records each to a server. The server passes them
+    in order to a sink and acks each one.
+  - Every seed cuts one client off for 1-25s and crashes the server once.
+  - The check: the sink gets every record exactly once and in order, and all clients
+    finish after the heal.
+  - `--buggy` resumes after the last record *written*, not the last *acknowledged*.
+    norn finds it on the first seed (`ClientsStuck`), and the printed `--seed` command
+    replays it byte for byte, in Debug and in ReleaseFast.
+  - The correct version passes 1000 seeds twice, with and without swarm faults.
+- Tests: 52 in all. The 9 new ones run plain `std.Io.net` code:
+  - echo larger than the window;
+  - refused, unknown name, unreachable, address in use;
+  - a short partition only delays, a long one times out;
+  - crash and restart give a reset;
+  - socketpair plus `operateTimeout`;
+  - swarm determinism, and a check that swarm faults bite on some seeds and not others.
+- The bank and log digests are unchanged.
+
+What was hard:
+
+- norn found a bug in the demo's "correct" client, under swarm faults.
+  - The server crashed after it received every record the client had written, but
+    before it acked them. The client, with nothing left to send, waited for acks
+    forever: a half-open connection, the textbook TCP-without-keepalive case.
+  - The fix is an ack timeout through `operateTimeout`. Without swarm it never showed
+    in 1000 seeds.
+- Quiescence and weather. Swarm weather is a recurring event, so a world with only
+  weather pending would never count as deadlocked. Deadlock detection ignores weather
+  events, and time still advances to them while anything else is live.
+- No lost wakeups. A socket op reads the host's futex word before trying, and only
+  sleeps if the word is unchanged. A delivery between the try and the sleep therefore
+  cannot be missed.
+- Batch semantics. std's `Batch` has `submitted`, `pending` and `completed` lists.
+  norn keeps ops that would block on `submitted` and never uses `pending`, so cancel
+  has nothing to stop. `batch.userdata` must stay null, which std asserts.
+- 0.17 error sets differ from memory. `NetWrite.Error` has no `BrokenPipe`, and a
+  connect timeout is `error.Timeout`, not `ConnectionTimedOut`.
+
+Open questions (for the owner), adding to the list:
+
+13. One-way partitions (A hears B, B does not hear A) are not built yet. Add them, or
+    wait for a workload that needs them?
+14. There is no keepalive model. Should a socket option, or a norn config, let
+    connections notice a dead peer without traffic?
+15. Lookup never fails and takes no time. Add lookup faults (NXDOMAIN, slow resolver)
+    to swarm?

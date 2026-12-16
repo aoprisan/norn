@@ -37,8 +37,9 @@ determinism n=seeds: check-zig
 determinism-all n=seeds: check-zig
     zig build sim -- --self-test --seeds {{n}} --workload bank
     zig build sim -- --self-test --seeds {{n}} --workload log
+    zig build sim -- --self-test --seeds {{n}} --workload echo
 
-# run a simulation workload (bank, log) over many seeds
+# run a simulation workload (bank, log, echo) over many seeds
 sim n=seeds workload="bank": check-zig
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload {{workload}}
 
@@ -46,6 +47,7 @@ sim n=seeds workload="bank": check-zig
 find-bugs n=seeds: check-zig
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload bank --buggy --expect-failure
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload log --buggy --expect-failure
+    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload echo --buggy --expect-failure
 
 # swarm mode: random fault mix per seed
 swarm n=seeds workload="log": check-zig
@@ -70,7 +72,7 @@ docs: check-zig
     zig build docs
 
 # everything CI runs
-ci: fmt-check test-all (determinism-all "200") (sim "200" "bank") (sim "200" "log") (find-bugs "200") (swarm "200" "log")
+ci: fmt-check test-all (determinism-all "200") (sim "200" "bank") (sim "200" "log") (sim "200" "echo") (find-bugs "200") (swarm "200" "log") (swarm "200" "echo")
 
 clean:
     rm -rf .zig-cache zig-out trace-*.log

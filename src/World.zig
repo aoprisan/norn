@@ -13,6 +13,7 @@ const fiber = @import("fiber.zig");
 const Prng = @import("Prng.zig");
 const Trace = @import("Trace.zig");
 const Disk = @import("Disk.zig");
+const Net = @import("Net.zig");
 const root = @import("root.zig");
 
 const World = @This();
@@ -22,8 +23,10 @@ pub const Timestamp = Io.Timestamp;
 
 pub const Faults = enum {
     none,
-    /// Each seed draws its own fault mix: disk errors, short reads and writes, bit flips,
-    /// failed fsyncs, a slow disk. Crashes are never random; the scenario calls `crash`.
+    /// Each seed draws its own fault mix. Disk: errors, short reads and writes, bit flips,
+    /// failed fsyncs, a slow disk. Network: resets, short writes, split segments, latency
+    /// spikes, hosts cut off for a while. Crashes are never random; the scenario calls
+    /// `crash`. `heal` turns every fault off.
     swarm,
 };
 
@@ -43,6 +46,7 @@ pub const default_seed: u64 = 0x9e3779b97f4a7c15;
 pub const InitError = error{ OutOfMemory, TooManyHosts, DuplicateHost };
 pub const SpawnError = error{ OutOfMemory, UnknownHost, HostDown };
 pub const CrashError = error{ UnknownHost, HostDown };
+pub const PartitionError = error{UnknownHost};
 pub const RestartError = error{ OutOfMemory, UnknownHost, HostUp };
 pub const RunError = error{
     /// A task started with `spawn` returned an error.
@@ -64,6 +68,9 @@ sched_prng: Prng,
 /// not shift the schedule by itself.
 fault_prng: Prng,
 disk_faults: DiskFaults,
+net: Net,
+/// Reused buffer for `Net.fire` results.
+net_fired: std.ArrayList(Net.Fired) = .empty,
 trace: Trace,
 step: u64 = 0,
 /// Virtual nanoseconds since the world started.
@@ -115,7 +122,10 @@ const Host = struct {
     cwd: *Disk.Node,
     /// Open files and directories; fd = index + `first_fd`. The lowest free slot is
     /// reused, as POSIX requires, so fd numbers are deterministic.
-    fds: std.ArrayList(?Handle) = .empty,
+    fds: std.ArrayList(?Fd) = .empty,
+    /// Futex word bumped whenever something changes for this host's sockets. Tasks whose
+    /// network op would block wait on it.
+    net_word: u32 = 0,
     /// False between `crash` and `restart`.
     up: bool = true,
 
@@ -166,7 +176,7 @@ const Task = struct {
         no_result: *const fn (context: *const anyopaque) void,
     };
     const State = enum { runnable, running, blocked, done };
-    const Wait = enum { none, futex, await, group, sleep, disk };
+    const Wait = enum { none, futex, await, group, sleep, disk, net };
     const WakeReason = enum { notified, timeout, canceled };
 };
 
@@ -217,6 +227,7 @@ pub fn init(gpa: Allocator, config: Config) InitError!*World {
         .sched_prng = .init(setup.next()),
         .fault_prng = undefined,
         .disk_faults = .{},
+        .net = undefined,
         .trace = .init(config.trace, 0),
         .clock_base = .{
             .real = y2020_ns + @as(i96, @intCast(setup.below(@intCast(10 * year_ns)))),
@@ -241,6 +252,9 @@ pub fn init(gpa: Allocator, config: Config) InitError!*World {
     // Drawn after everything above, so adding faults did not change M1 trace hashes.
     w.fault_prng = .init(setup.next());
     if (config.faults == .swarm) w.disk_faults = .draw(&setup);
+    const net_seed = setup.next();
+    const net_faults: Net.Faults = if (config.faults == .swarm) .draw(&setup) else .{};
+    w.net = try .init(gpa, config.hosts.len, net_seed, net_faults);
     return w;
 }
 
@@ -265,6 +279,8 @@ pub fn deinit(w: *World) void {
         h.fds.deinit(gpa);
     }
     gpa.free(w.hosts);
+    w.net.deinit();
+    w.net_fired.deinit(gpa);
     gpa.destroy(w);
 }
 
@@ -302,6 +318,7 @@ pub fn crash(w: *World, host: []const u8) CrashError!void {
     if (!h.up) return error.HostDown;
     w.killTasks(h);
     h.fds.clearRetainingCapacity();
+    w.net.crashHost(h.index);
     h.disk.crash(&w.fault_prng);
     h.cwd = h.disk.root;
     h.stderr_mutex = .init;
@@ -314,11 +331,33 @@ pub fn restart(w: *World, host: []const u8, comptime f: anytype, args: anytype) 
     const h = w.hostByName(host) orelse return error.UnknownHost;
     if (h.up) return error.HostUp;
     h.up = true;
+    w.net.restartHost(h.index);
     w.trace.record(.{ .step = w.step, .time = w.vt, .host = h.index, .task = 0, .kind = .restart, .arg = 0 });
     w.spawn(host, f, args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnknownHost, error.HostDown => unreachable,
     };
+}
+
+/// Cuts every host in `a` off from every host in `b`, both ways. Packets between them are
+/// held and retransmitted; connections time out after `Net.give_up_ns`.
+pub fn partition(w: *World, a: []const []const u8, b: []const []const u8) PartitionError!void {
+    for (a) |x| {
+        const ha = w.hostByName(x) orelse return error.UnknownHost;
+        for (b) |y| {
+            const hb = w.hostByName(y) orelse return error.UnknownHost;
+            w.net.cut(ha.index, hb.index);
+        }
+    }
+    w.trace.record(.{ .step = w.step, .time = w.vt, .host = 0, .task = 0, .kind = .partition, .arg = w.net.cuts.items.len });
+}
+
+/// Removes every partition and turns every fault off (disk and network), for the rest of
+/// the run: what is left to check is liveness.
+pub fn heal(w: *World) void {
+    w.net.heal();
+    w.disk_faults = .{};
+    w.trace.record(.{ .step = w.step, .time = w.vt, .host = 0, .task = 0, .kind = .heal, .arg = 0 });
 }
 
 /// Runs the world for `d` of virtual time.
@@ -376,6 +415,7 @@ pub fn writeReport(w: *World, out: *Io.Writer) Io.Writer.Error!void {
         f.task, w.hosts[f.host].name, f.err,
     });
     for (w.hosts) |*h| if (!h.up) try out.print("  host {s} is down (crashed)\n", .{h.name});
+    for (w.net.cuts.items) |c| try out.print("  partition: {s} <-/-> {s}\n", .{ w.hosts[c.a].name, w.hosts[c.b].name });
     for (w.live.items) |t| {
         if (t.state == .done) continue;
         try out.print("  task {d} ({t}) on {s}: {t}", .{ t.id, t.kind, t.host.name, t.state });
@@ -413,10 +453,13 @@ fn drive(w: *World, limit: u64, cond: ?*const fn (*World) bool) RunError!DriveRe
             w.runTask(t);
             continue;
         }
-        const next = w.nextTimer() orelse return .quiescent;
+        // Network weather alone does not count as something that can still happen.
+        const live = minOpt(w.nextTimer(), w.net.nextTime(false)) orelse return .quiescent;
+        const next = @min(live, w.net.nextTime(true) orelse live);
         if (next > limit) return .reached_limit;
         try w.advanceTo(next);
         w.fireTimers();
+        w.fireNet();
     }
 }
 
@@ -493,7 +536,7 @@ fn block(w: *World, wait: Task.Wait, cancelable: bool, deadline: ?u64) Task.Wake
 
 fn wake(w: *World, t: *Task, reason: Task.WakeReason) void {
     assert(t.state == .blocked);
-    if (t.wait == .futex) {
+    if (t.wait == .futex or t.wait == .net) {
         for (w.futex_waiters.items, 0..) |x, i| if (x == t) {
             _ = w.futex_waiters.orderedRemove(i);
             break;
@@ -534,6 +577,33 @@ fn fireTimers(w: *World) void {
         w.record(tm.task, .timer, 0);
         w.wake(tm.task, .timeout);
     }
+}
+
+fn minOpt(a: ?u64, b: ?u64) ?u64 {
+    if (a) |x| return if (b) |y| @min(x, y) else x;
+    return b;
+}
+
+fn fireNet(w: *World) void {
+    w.net_fired.clearRetainingCapacity();
+    w.net.fire(w.vt, &w.net_fired);
+    for (w.net_fired.items) |f| w.trace.record(.{
+        .step = w.step,
+        .time = w.vt,
+        .host = f.host,
+        .task = 0,
+        .kind = .net,
+        .arg = @as(u64, @backingInt(NetOp.deliver)) << 56 | @as(u64, f.conn) << 24 | @min(f.bytes, 0xffffff),
+    });
+    w.netNotify();
+}
+
+/// Wakes every task waiting on the network of a host whose sockets changed.
+fn netNotify(w: *World) void {
+    for (w.hosts) |*h| if (w.net.takeDirty(h.index)) {
+        h.net_word +%= 1;
+        impl.futexWake(h, &h.net_word, std.math.maxInt(u32));
+    };
 }
 
 fn advanceTo(w: *World, t: u64) RunError!void {
@@ -781,6 +851,13 @@ const DiskFaults = struct {
 
 const first_fd = 3;
 
+/// What a host fd refers to.
+const Fd = union(enum) {
+    file: Handle,
+    listener: *Net.Listener,
+    stream: *Net.Endpoint,
+};
+
 const Handle = struct {
     node: *Disk.Node,
     read: bool,
@@ -798,7 +875,7 @@ fn badHandle(h: *Host, fd: Io.File.Handle) noreturn {
     });
 }
 
-fn handleOf(h: *Host, fd: Io.File.Handle) *Handle {
+fn fdOf(h: *Host, fd: Io.File.Handle) *Fd {
     if (fd >= first_fd) {
         const i: usize = @intCast(fd - first_fd);
         if (i < h.fds.items.len) if (h.fds.items[i]) |*x| return x;
@@ -806,7 +883,18 @@ fn handleOf(h: *Host, fd: Io.File.Handle) *Handle {
     badHandle(h, fd);
 }
 
-fn openFd(h: *Host, x: Handle) Io.File.Handle {
+fn handleOf(h: *Host, fd: Io.File.Handle) *Handle {
+    return switch (fdOf(h, fd).*) {
+        .file => |*x| x,
+        else => std.debug.panic("norn: handle {d} on host {s} is a socket, used as a file or directory", .{ fd, h.name }),
+    };
+}
+
+fn openFile(h: *Host, x: Handle) Io.File.Handle {
+    return openFd(h, .{ .file = x });
+}
+
+fn openFd(h: *Host, x: Fd) Io.File.Handle {
     for (h.fds.items, 0..) |*slot, i| if (slot.* == null) {
         slot.* = x;
         return @intCast(i + first_fd);
@@ -816,7 +904,7 @@ fn openFd(h: *Host, x: Handle) Io.File.Handle {
 }
 
 fn closeFd(h: *Host, fd: Io.File.Handle) void {
-    releaseLock(h, fd);
+    if (fdOf(h, fd).* == .file) releaseLock(h, fd);
     h.fds.items[@intCast(fd - first_fd)] = null;
 }
 
@@ -1028,6 +1116,64 @@ fn fileRead(h: *Host, x: *Handle, offset: u64, data: []const []u8) error{ NotOpe
     }
     recordDisk(h, .read, x.node);
     return done;
+}
+
+// ---------------------------------------------------------------------------------------
+// Network: waiting, trace
+// ---------------------------------------------------------------------------------------
+
+const NetOp = enum(u8) { deliver, read, write, listen, connect, accept, close, shutdown, refused, lookup };
+
+fn recordNet(h: *Host, op: NetOp, conn: u32, n: usize) void {
+    const w = h.world;
+    w.trace.record(.{
+        .step = w.step,
+        .time = w.vt,
+        .host = h.index,
+        .task = if (w.current) |t| t.id else 0,
+        .kind = .net,
+        .arg = @as(u64, @backingInt(op)) << 56 | @as(u64, conn) << 24 | @min(n, 0xffffff),
+    });
+}
+
+/// Blocks until something changes for `h`'s sockets, i.e. `h.net_word` is no longer
+/// `word`, or the deadline passes. A cancelation point.
+fn waitNet(w: *World, h: *Host, word: u32, deadline: ?u64) error{ Canceled, Timeout }!void {
+    const t = w.requireTask("a network operation that would block");
+    if (takeCancel(t)) return error.Canceled;
+    if (h.net_word != word) return;
+    if (deadline) |d| if (d <= w.vt) return error.Timeout;
+    t.futex_addr = @intFromPtr(&h.net_word);
+    w.futex_waiters.append(w.gpa, t) catch @panic("norn: out of memory");
+    switch (w.block(.net, true, deadline)) {
+        .notified => {},
+        .timeout => return error.Timeout,
+        .canceled => {
+            t.cancel_acked = true;
+            return error.Canceled;
+        },
+    }
+}
+
+/// Sleeps the current task for `d` virtual nanoseconds (network latency). Cancelable.
+fn netSleep(w: *World, d: u64) Io.Cancelable!void {
+    const t = w.requireTask("a network operation");
+    if (takeCancel(t)) return error.Canceled;
+    switch (w.block(.net, true, w.vt + d)) {
+        .timeout => {},
+        .notified => unreachable,
+        .canceled => {
+            t.cancel_acked = true;
+            return error.Canceled;
+        },
+    }
+}
+
+fn streamOf(h: *Host, fd: Io.net.Socket.Handle) ?*Net.Endpoint {
+    return switch (fdOf(h, fd).*) {
+        .stream => |e| e,
+        else => null,
+    };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1245,6 +1391,21 @@ const impl = struct {
         const h = hostOf(userdata);
         const w = h.world;
         if (w.current) |t| if (takeCancel(t)) return error.Canceled;
+        while (true) {
+            const word = h.net_word;
+            if (tryOperate(h, operation)) |r| return r;
+            w.waitNet(h, word, null) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Timeout => unreachable,
+            };
+        }
+    }
+
+    /// Runs an operation if it can complete now; null if it would block (only network
+    /// operations do). Never yields before returning null, so a waiter cannot miss the
+    /// change it waits for.
+    fn tryOperate(h: *Host, operation: Io.Operation) ?Io.Operation.Result {
+        const w = h.world;
         switch (operation) {
             .file_write_streaming => |op| {
                 if (!is_stdio.file(op.file)) {
@@ -1288,12 +1449,89 @@ const impl = struct {
                 if (n == 0 and want > 0) return .{ .file_read_streaming = error.EndOfStream };
                 return .{ .file_read_streaming = n };
             },
+            .net_read => |op| {
+                if (op.control.len > 0) root.unsupported("operate(.net_read) with control data");
+                const e = switch (fdOf(h, op.socket_handle).*) {
+                    .stream => |e| e,
+                    else => return .{ .net_read = error.SocketUnconnected },
+                };
+                const n = (w.net.read(e, op.data) catch |err| return .{ .net_read = err }) orelse return null;
+                recordNet(h, .read, e.conn.id, n);
+                w.netNotify();
+                w.maybeYield();
+                return .{ .net_read = .{ .data_len = n } };
+            },
+            .net_write => |op| {
+                if (op.control.len > 0) root.unsupported("operate(.net_write) with control data");
+                const e = switch (fdOf(h, op.socket_handle).*) {
+                    .stream => |e| e,
+                    else => return .{ .net_write = error.SocketUnconnected },
+                };
+                const n = (w.net.write(e, w.vt, op.header, op.data, op.splat) catch |err| return .{ .net_write = err }) orelse return null;
+                recordNet(h, .write, e.conn.id, n);
+                w.netNotify();
+                w.maybeYield();
+                return .{ .net_write = n };
+            },
             .device_io_control => root.unsupported("operate(.device_io_control)"),
-            .net_receive => root.unsupported("operate(.net_receive)"),
-            .net_send => root.unsupported("operate(.net_send)"),
-            .net_read => root.unsupported("operate(.net_read)"),
-            .net_write => root.unsupported("operate(.net_write)"),
+            .net_receive => root.unsupported("operate(.net_receive) (datagrams arrive in M6)"),
+            .net_send => root.unsupported("operate(.net_send) (datagrams arrive in M6)"),
         }
+    }
+
+    pub fn batchAwaitAsync(userdata: ?*anyopaque, batch: *Io.Batch) Io.Cancelable!void {
+        awaitBatch(hostOf(userdata), batch, null) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Timeout => unreachable,
+        };
+    }
+
+    pub fn batchAwaitConcurrent(userdata: ?*anyopaque, batch: *Io.Batch, timeout: Io.Timeout) Io.Batch.AwaitConcurrentError!void {
+        const h = hostOf(userdata);
+        return awaitBatch(h, batch, h.world.deadlineOf(timeout));
+    }
+
+    /// Operations that would block stay on the `submitted` list until they can complete;
+    /// norn never uses `pending`, so `batchCancel` has nothing left to stop and
+    /// `batch.userdata` stays null.
+    fn awaitBatch(h: *Host, batch: *Io.Batch, deadline: ?u64) error{ Canceled, Timeout }!void {
+        const w = h.world;
+        if (w.current) |t| if (takeCancel(t)) return error.Canceled;
+        while (true) {
+            const word = h.net_word;
+            var completed = false;
+            var prev: Io.Operation.OptionalIndex = .none;
+            var index = batch.submitted.head;
+            while (index != .none) {
+                const storage = &batch.storage[index.toIndex()];
+                const next = storage.submission.node.next;
+                if (tryOperate(h, storage.submission.operation)) |result| {
+                    completed = true;
+                    // Unlink from `submitted`.
+                    switch (prev) {
+                        .none => batch.submitted.head = next,
+                        else => |p| batch.storage[p.toIndex()].submission.node.next = next,
+                    }
+                    if (batch.submitted.tail == index) batch.submitted.tail = prev;
+                    // Append to `completed`.
+                    storage.* = .{ .completion = .{ .node = .{ .next = .none }, .result = result } };
+                    switch (batch.completed.tail) {
+                        .none => batch.completed.head = index,
+                        else => |tl| batch.storage[tl.toIndex()].completion.node.next = index,
+                    }
+                    batch.completed.tail = index;
+                } else prev = index;
+                index = next;
+            }
+            if (completed or batch.submitted.head == .none) return;
+            try w.waitNet(h, word, deadline);
+        }
+    }
+
+    pub fn batchCancel(userdata: ?*anyopaque, batch: *Io.Batch) void {
+        _ = userdata;
+        // std already moved `submitted` back to `unused`, and norn keeps nothing pending.
+        assert(batch.pending.head == .none);
     }
 
     pub fn lockStderr(userdata: ?*anyopaque, terminal_mode: ?Io.Terminal.Mode) Io.Cancelable!Io.LockedStderr {
@@ -1599,7 +1837,7 @@ const impl = struct {
         try fsEnter(h);
         const n = try h.disk.lookup(dirNode(h, dir), sub_path);
         if (n.kind != .dir) return error.NotDir;
-        const fd = openFd(h, .{ .node = n, .read = true, .write = false });
+        const fd = openFile(h, .{ .node = n, .read = true, .write = false });
         recordDisk(h, .open, n);
         h.world.diskWait(.none);
         return .{ .handle = fd };
@@ -1646,7 +1884,7 @@ const impl = struct {
             break :blk n;
         };
         if (!created and options.truncate and n.data.items.len > 0) h.disk.setLength(n, 0, fsNow(h));
-        const fd = openFd(h, .{ .node = n, .read = options.read, .write = true });
+        const fd = openFile(h, .{ .node = n, .read = options.read, .write = true });
         errdefer closeFd(h, fd);
         if (options.lock != .none) try lockFd(h, fd, options.lock, options.lock_nonblocking);
         recordDisk(h, .create, n);
@@ -1659,7 +1897,7 @@ const impl = struct {
         try fsEnter(h);
         const n = try h.disk.lookup(dirNode(h, dir), sub_path);
         if (n.kind == .dir and (!options.allow_directory or options.isWrite())) return error.IsDir;
-        const fd = openFd(h, .{
+        const fd = openFile(h, .{
             .node = n,
             .read = options.isRead() and !options.path_only,
             .write = options.isWrite() and !options.path_only,
@@ -1847,6 +2085,163 @@ const impl = struct {
         const n = try h.disk.lookup(h.cwd, path);
         if (n.kind != .dir) return error.NotDir;
         h.cwd = n;
+    }
+
+    pub fn netListenIp(userdata: ?*anyopaque, address: *const Io.net.IpAddress, options: Io.net.IpAddress.ListenOptions) Io.net.IpAddress.ListenError!Io.net.Socket {
+        const h = hostOf(userdata);
+        const w = h.world;
+        if (w.current) |t| if (takeCancel(t)) return error.Canceled;
+        if (options.mode != .stream) return error.SocketModeUnsupported;
+        if (options.protocol != .tcp) return error.ProtocolUnsupportedBySystem;
+        const ip4 = switch (address.*) {
+            .ip4 => |a| a,
+            .ip6 => return error.AddressFamilyUnsupported,
+        };
+        const l = try w.net.listen(h.index, ip4, options.kernel_backlog);
+        const fd = openFd(h, .{ .listener = l });
+        recordNet(h, .listen, l.address.port, 0);
+        return .{ .handle = fd, .address = .{ .ip4 = l.address } };
+    }
+
+    pub fn netAccept(userdata: ?*anyopaque, server: Io.net.Socket.Handle, options: Io.net.Server.AcceptOptions) Io.net.Server.AcceptError!Io.net.Socket {
+        _ = options;
+        const h = hostOf(userdata);
+        const w = h.world;
+        if (w.current) |t| if (takeCancel(t)) return error.Canceled;
+        while (true) {
+            const word = h.net_word;
+            const l = switch (fdOf(h, server).*) {
+                .listener => |l| l,
+                else => return error.SocketNotListening,
+            };
+            if (w.net.accept(l)) |e| {
+                const fd = openFd(h, .{ .stream = e });
+                recordNet(h, .accept, e.conn.id, 0);
+                w.maybeYield();
+                return .{ .handle = fd, .address = .{ .ip4 = e.remote } };
+            }
+            w.waitNet(h, word, null) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Timeout => unreachable,
+            };
+        }
+    }
+
+    pub fn netConnectIp(userdata: ?*anyopaque, address: *const Io.net.IpAddress, options: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
+        const h = hostOf(userdata);
+        const w = h.world;
+        if (w.current) |t| if (takeCancel(t)) return error.Canceled;
+        if (options.mode != .stream) return error.SocketModeUnsupported;
+        const ip4 = switch (address.*) {
+            .ip4 => |a| a,
+            .ip6 => return error.AddressFamilyUnsupported,
+        };
+        const target = w.net.hostOfIp(ip4.bytes, h.index) orelse return error.HostUnreachable;
+        // With no timeout given, give up as a retransmitting sender would.
+        const deadline = w.deadlineOf(options.timeout) orelse w.vt + Net.give_up_ns;
+        var rto: u64 = std.time.ns_per_s;
+        while (true) {
+            if (w.net.routable(h.index, target)) {
+                try w.netSleep(w.net.latency(h.index, target)); // SYN on the wire
+                if (w.net.routable(h.index, target)) switch (w.net.syn(h.index, target, ip4.port)) {
+                    .refused => {
+                        try w.netSleep(w.net.latency(target, h.index));
+                        recordNet(h, .refused, 0, ip4.port);
+                        return error.ConnectionRefused;
+                    },
+                    .dropped => {},
+                    .accepted => |e| {
+                        w.netNotify(); // the listener has a new connection
+                        w.netSleep(w.net.latency(target, h.index)) catch |err| {
+                            w.net.close(e, w.vt);
+                            return err;
+                        };
+                        const fd = openFd(h, .{ .stream = e });
+                        recordNet(h, .connect, e.conn.id, 0);
+                        return .{ .handle = fd, .address = address.* };
+                    },
+                };
+            }
+            // The SYN was lost (partition, host down, backlog full): retry with backoff.
+            if (w.vt + rto >= deadline) {
+                if (deadline > w.vt) try w.netSleep(deadline - w.vt);
+                return error.Timeout;
+            }
+            try w.netSleep(rto);
+            rto *= 2;
+        }
+    }
+
+    pub fn netSocketCreatePair(userdata: ?*anyopaque, options: Io.net.Socket.CreatePairOptions) Io.net.Socket.CreatePairError![2]Io.net.Socket {
+        const h = hostOf(userdata);
+        if (h.world.current) |t| if (takeCancel(t)) return error.Canceled;
+        if (options.mode != .stream) return error.SocketModeUnsupported;
+        if (options.family != .ip4) return error.AddressFamilyUnsupported;
+        const ends = h.world.net.pair(h.index);
+        var out: [2]Io.net.Socket = undefined;
+        for (ends, &out) |e, *o| o.* = .{ .handle = openFd(h, .{ .stream = e }), .address = .{ .ip4 = e.local } };
+        recordNet(h, .connect, ends[0].conn.id, 0);
+        return out;
+    }
+
+    pub fn netWriteFile(userdata: ?*anyopaque, handle: Io.net.Socket.Handle, header: []const u8, reader: *Io.File.Reader, limit: Io.Limit) Io.net.Stream.Writer.WriteFileError!usize {
+        _ = .{ userdata, handle, header, reader, limit };
+        return error.Unimplemented; // std falls back to read + write
+    }
+
+    pub fn netClose(userdata: ?*anyopaque, sockets: []const Io.net.Socket) void {
+        const h = hostOf(userdata);
+        const w = h.world;
+        for (sockets) |sock| {
+            switch (fdOf(h, sock.handle).*) {
+                .listener => |l| w.net.closeListener(l, w.vt),
+                .stream => |e| {
+                    recordNet(h, .close, e.conn.id, 0);
+                    w.net.close(e, w.vt);
+                },
+                .file => std.debug.panic("norn: netClose on file handle {d} (host {s})", .{ sock.handle, h.name }),
+            }
+            closeFd(h, sock.handle);
+        }
+        w.netNotify();
+    }
+
+    pub fn netShutdown(userdata: ?*anyopaque, handle: Io.net.Socket.Handle, how: Io.net.ShutdownHow) Io.net.ShutdownError!void {
+        const h = hostOf(userdata);
+        const w = h.world;
+        if (w.current) |t| if (takeCancel(t)) return error.Canceled;
+        const e = streamOf(h, handle) orelse return error.SocketUnconnected;
+        try w.net.shutdown(e, w.vt, how);
+        recordNet(h, .shutdown, e.conn.id, @backingInt(how));
+        w.netNotify();
+    }
+
+    /// Names are the World's host names (case-insensitive), "localhost", or IPv4 literals.
+    /// There is no DNS server to fail; lookups are instant.
+    pub fn netLookup(userdata: ?*anyopaque, host_name: Io.net.HostName, resolved: *Io.Queue(Io.net.HostName.LookupResult), options: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
+        const h = hostOf(userdata);
+        const w = h.world;
+        const hio = h.io();
+        defer resolved.close(hio);
+        if (w.current) |t| if (takeCancel(t)) return error.Canceled;
+        if (options.family == .ip6) return error.UnknownHostName;
+        const name = host_name.bytes;
+        const bytes: [4]u8 = blk: {
+            if (Io.net.IpAddress.parseIp4(name, options.port)) |a| break :blk a.ip4.bytes else |_| {}
+            if (std.ascii.eqlIgnoreCase(name, "localhost")) break :blk .{ 127, 0, 0, 1 };
+            for (w.hosts) |*o| if (std.ascii.eqlIgnoreCase(name, o.name)) break :blk Net.hostIp(o.index);
+            return error.UnknownHostName;
+        };
+        recordNet(h, .lookup, 0, 0);
+        const address: Io.net.HostName.LookupResult = .{ .address = .{ .ip4 = .{ .bytes = bytes, .port = options.port } } };
+        const put = if (options.canonical_name_buffer) |buf| blk: {
+            @memcpy(buf[0..name.len], name);
+            break :blk resolved.putAll(hio, &.{ address, .{ .canonical_name = .{ .bytes = buf[0..name.len] } } });
+        } else resolved.putOne(hio, address);
+        put catch |err| switch (err) {
+            error.Closed => unreachable, // must not be closed until this returns
+            error.Canceled => return error.Canceled,
+        };
     }
 };
 

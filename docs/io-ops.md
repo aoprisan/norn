@@ -77,10 +77,10 @@ milestone column only says when the panic goes away. Nothing falls back to the r
 
 | name | what it does | norn plan | notes |
 |---|---|---|---|
-| `operate` | Perform one `Operation`: `file_read_streaming`, `file_write_streaming`, `device_io_control`, `net_receive`, `net_send`, `net_read`, `net_write` | simulate | M1 for stdio (fds 0/1/2: stdout/stderr captured per host into the trace/log, stdin empty or scripted). M2 for simulated files and pipes. M3 for `net_read`/`net_write` (stream sockets: short reads/writes, resets, slow peer, `BrokenPipe`). `net_send`/`net_receive` are datagrams: later (M6, UDP). `device_io_control` (ioctl) and non-empty `control` data: **unsupported**. |
-| `batchAwaitAsync` | Wait until at least one op in a `Batch` completes | simulate | M3. Needed once streams can block. |
-| `batchAwaitConcurrent` | Same, with timeout, ops must run concurrently | simulate | M3. `operateTimeout` (`Io.zig:562`) is built on it, so any read-with-timeout needs it. |
-| `batchCancel` | Cancel pending ops of a batch and wait | simulate | M3. Must leave `batch.userdata == null` (asserted by std). |
+| `operate` | Perform one `Operation`: `file_read_streaming`, `file_write_streaming`, `device_io_control`, `net_receive`, `net_send`, `net_read`, `net_write` | simulate | M1 for stdio (fds 0/1/2: stdout/stderr captured per host into the trace/log, stdin empty or scripted). M2 for simulated files and pipes. M3 (done) for `net_read`/`net_write` on stream sockets: backpressure, short reads/writes, resets, timeouts (0.17's `NetWrite.Error` has no `BrokenPipe`; writing after a local shutdown gives `SocketUnconnected`). `net_send`/`net_receive` are datagrams: later (M6, UDP). `device_io_control` (ioctl) and non-empty `control` data: **unsupported**. |
+| `batchAwaitAsync` | Wait until at least one op in a `Batch` completes | simulate | M3 (done). Ops that would block stay on `submitted` until they can complete; `pending` is never used. |
+| `batchAwaitConcurrent` | Same, with timeout, ops must run concurrently | simulate | M3 (done). `operateTimeout` (`Io.zig:562`) is built on it; tested with a socket read timeout. |
+| `batchCancel` | Cancel pending ops of a batch and wait | simulate | M3 (done). Nothing is ever pending, so there is nothing to stop; `batch.userdata` stays null. |
 
 ## File system: directories (26 ops)
 
@@ -181,19 +181,19 @@ milestone column only says when the panic goes away. Nothing falls back to the r
 
 | name | what it does | norn plan | notes |
 |---|---|---|---|
-| `netListenIp` | socket + bind + listen (TCP) | simulate | M3. Addresses from the World host table. Port conflicts give `AddressInUse`. |
-| `netAccept` | Accept a connection | simulate | M3. Blocking, cancelation point. |
+| `netListenIp` | socket + bind + listen (TCP) | simulate | M3 (done). Host `i` is `10.0.x.y` (`x.y = i + 1`); also `0.0.0.0` and `127.x`. Port 0 picks an ephemeral port. Port conflicts give `AddressInUse`. IPv6: `AddressFamilyUnsupported`. |
+| `netAccept` | Accept a connection | simulate | M3 (done). Blocking, cancelation point. |
 | `netBindIp` | Bind a datagram socket | later | M6, UDP. |
-| `netConnectIp` | Connect (TCP) | simulate | M3. Latency, `ConnectionRefused`, timeouts, partitions. |
+| `netConnectIp` | Connect (TCP) | simulate | M3 (done). One round trip; `ConnectionRefused`, `HostUnreachable` (no such host), SYN retries into a partition or a down host until `error.Timeout` (connect timeout, else 15s). |
 | `netListenUnix` | Listen on a unix socket | later | Could map to an intra-host stream. |
 | `netConnectUnix` | Connect a unix socket | later | |
-| `netSocketCreatePair` | socketpair | simulate | M3. In-memory pair; cheap. |
-| `netWriteFile` | sendfile to a socket | simulate | M3. `error.Unimplemented` fallback, like the file variants. |
-| `netClose` | Close sockets (takes `[]const net.Socket` in 0.17) | simulate | M3. Peer sees EOF after in-flight data is delivered. |
-| `netShutdown` | shutdown(recv/send/both) | simulate | M3 |
+| `netSocketCreatePair` | socketpair | simulate | M3 (done). Loopback pair, IPv4 stream only. |
+| `netWriteFile` | sendfile to a socket | simulate | M3 (done). `error.Unimplemented`: std falls back to read + write. |
+| `netClose` | Close sockets (takes `[]const net.Socket` in 0.17) | simulate | M3 (done). Peer sees EOF after in-flight data; closing with unread data sends a reset. Closing a listener resets connections not yet accepted. |
+| `netShutdown` | shutdown(recv/send/both) | simulate | M3 (done) |
 | `netInterfaceNameResolve` | Interface name to index | unsupported | Real host networking concept. |
 | `netInterfaceName` | Interface index to name | unsupported | |
-| `netLookup` | DNS / hosts resolution into a `Queue(LookupResult)` | simulate | M3. Static table from World config. Results are pushed into the caller's `Io.Queue`, which runs on norn's own futex, so it works unchanged. Faults: lookup failure, delay. |
+| `netLookup` | DNS / hosts resolution into a `Queue(LookupResult)` | simulate | M3 (done). World host names (case-insensitive), `localhost`, IPv4 literals; instant. Results are pushed into the caller's `Io.Queue`, which runs on norn's own futex, so it works unchanged (`HostName.connect` works on top). Lookup faults: later. |
 
 ## Totals
 

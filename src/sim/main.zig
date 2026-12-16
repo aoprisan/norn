@@ -2,8 +2,10 @@
 //!
 //!   bank   (M1) worker pool, queue, mutex, timeouts over three hosts   src/sim/bank.zig
 //!   log    (M2) a file replaced by write + rename, crashed and restarted  src/sim/log.zig
+//!   echo   (M3) clients stream records to a server through a partition   src/sim/echo.zig
+//!               and a server crash
 //!
-//!   norn-sim [--workload bank|log] --seeds N   run N seeds
+//!   norn-sim [--workload bank|log|echo] --seeds N   run N seeds
 //!   norn-sim --seed 0xX                        run one seed and print a summary
 //!   norn-sim --self-test                       run every seed twice; trace hashes must match
 //!   norn-sim --buggy                           the workload's known bug (to see it found
@@ -16,8 +18,9 @@ const Io = std.Io;
 const norn = @import("norn");
 const bank = @import("bank.zig");
 const log = @import("log.zig");
+const echo = @import("echo.zig");
 
-const Workload = enum { bank, log };
+const Workload = enum { bank, log, echo };
 
 const Options = struct {
     workload: Workload = .bank,
@@ -66,7 +69,7 @@ fn parseArgs(args: []const []const u8, out: *Io.Writer) !Options {
 }
 
 fn usage(out: *Io.Writer) error{ Usage, WriteFailed } {
-    try out.writeAll("usage: norn-sim [--workload bank|log] [--seeds N] [--seed X] [--self-test] " ++
+    try out.writeAll("usage: norn-sim [--workload bank|log|echo] [--seeds N] [--seed X] [--self-test] " ++
         "[--faults none|swarm] [--buggy] [--expect-failure]\n");
     return error.Usage;
 }
@@ -91,6 +94,7 @@ fn runSeeds(comptime wl: Workload, gpa: std.mem.Allocator, opts: Options, out: *
     const W = switch (wl) {
         .bank => bank,
         .log => log,
+        .echo => echo,
     };
     W.buggy = opts.buggy;
     var digest: std.hash.Wyhash = .init(0);
@@ -102,7 +106,9 @@ fn runSeeds(comptime wl: Workload, gpa: std.mem.Allocator, opts: Options, out: *
             const w = try norn.World.init(gpa, .{ .seed = seed, .hosts = W.hosts, .faults = opts.faults });
             defer w.deinit();
             W.scenario(w) catch |err| {
-                try out.print("seed 0x{x:0>16} FAIL: error.{t}\n", .{ seed, err });
+                try out.print("seed 0x{x:0>16} FAIL: error.{t}: ", .{ seed, err });
+                try W.summary(out);
+                try out.writeByte('\n');
                 try w.writeReport(out);
                 try out.print("replay: zig build sim -- --workload {t} --seed 0x{x:0>16}{s}{s}\n", .{
                     wl,

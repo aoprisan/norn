@@ -80,4 +80,6 @@ test {
     _ = @import("tests.zig");
     _ = @import("Disk.zig");
     _ = @import("disk_tests.zig");
+    _ = @import("Net.zig");
+    _ = @import("net_tests.zig");
 }

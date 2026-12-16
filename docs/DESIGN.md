@@ -86,6 +86,29 @@ simulated, not real. (Config flag can force that error, to test fallback paths.)
   connection.
 - Later: UDP, TLS passthrough (real `std.crypto.tls` over a simulated stream works for free).
 
+As built in M3 (`src/Net.zig`; the `std.Io` ops are in `src/World.zig`):
+
+- Host `i` (in `Config.hosts` order) is `10.0.x.y` with `x.y = i + 1`; `127.0.0.1` and
+  `0.0.0.0` are the host itself. Lookup resolves host names (case-insensitive),
+  `localhost` and IPv4 literals; IPv6 is unsupported for now.
+- One-way latency between two hosts: a per-world base of 50-500µs plus up to half of it
+  per segment; loopback 2-10µs. A connect costs one round trip.
+- Per direction, a connection is an in-order queue of segments. Unread plus in-flight
+  bytes are capped at 64KiB; a writer beyond that blocks (backpressure).
+- A partition or a down receiver holds segments; they are retransmitted with backoff
+  (200ms doubling to 3s). After 15s the sender's side fails with `ConnectionTimedOut`;
+  the receiver is not told, as in TCP without keepalive. A SYN into a partition is
+  retried (1s doubling) until the connect timeout, or 15s: `error.Timeout`.
+- A crash drops the host's connections silently. Once the host is back, a segment for a
+  connection it lost is answered with a reset. Closing with unread data sends a reset
+  (as Linux does); otherwise the peer reads end-of-stream after the data.
+- Faults with `.swarm` (each on for about half the seeds): reset, short write, segment
+  split (short reads), latency spike, and "weather": one host cut off from all others
+  for 10ms-2s at a time. `heal` stops all of it.
+- Blocking: a socket op that cannot complete waits on its host's network futex word,
+  which the model bumps on every change. `Io.Batch` and `operateTimeout` use the same
+  wait, with a deadline.
+
 ### Disk
 
 - Per-host in-memory filesystem: dirs, files, hard links, rename, fsync, flock, per-host
@@ -145,7 +168,7 @@ pub const World = struct {
     pub fn runUntil(w: *World, cond: anytype, timeout: Duration) !void;
 
     // Faults you trigger yourself, in addition to the random fault model
-    pub fn partition(w: *World, a: []const []const u8, b: []const []const u8) void;
+    pub fn partition(w: *World, a: []const []const u8, b: []const []const u8) PartitionError!void; // { UnknownHost }
     pub fn crash(w: *World, host: []const u8) CrashError!void;   // { UnknownHost, HostDown }
     pub fn restart(w: *World, host: []const u8, comptime f: anytype, args: anytype) RestartError!void; // { OutOfMemory, UnknownHost, HostUp }
     pub fn heal(w: *World) void;    // stop all faults (for liveness checks)
@@ -171,7 +194,10 @@ Notes on the sketch, checked against Zig 0.17.1 (M0):
 
 - M1 implemented `init`, `deinit`, `io`, `spawn`, `runFor`, `runUntil`, `now`, `seed`,
   plus `traceHash` and `writeReport` (added: tests and the runner need them).
-  M2 added `crash` and `restart`. `partition` and `heal` come with M3.
+  M2 added `crash` and `restart`, M3 `partition` and `heal`.
+- `partition(a, b)` cuts every host in `a` from every host in `b`, both ways; cuts add
+  up. One-way partitions are not built yet. `heal` removes every cut and turns every
+  random fault off, disk and network, for the rest of the run.
 - `crash` and `restart` are called from the scenario. While a host is down, `spawn` on
   it returns `error.HostDown`, but `io(host)` still works from the scenario, to inspect
   or prepare its disk. File ops called from the scenario never wait and never fault.
@@ -181,7 +207,7 @@ Notes on the sketch, checked against Zig 0.17.1 (M0):
   taking nothing or `*World`.
 - Each error set is precise: `InitError`, `SpawnError` (`OutOfMemory`, `UnknownHost`,
   `HostDown`), `RunError` (`TaskFailed`, `Deadlock`, `Timeout`, `StepLimitExceeded`,
-  `TimeLimitExceeded`), `CrashError`, `RestartError`.
+  `TimeLimitExceeded`), `CrashError`, `RestartError`, `PartitionError`.
 - `TraceMode` is `.hash` (hash only) or `.ring` (hash plus the last 256 events for the
   report).
 
@@ -224,7 +250,7 @@ Keep the smallest config that still fails. Print it next to the seed.
 | M0 | Read 0.17 `std.Io`; list every vtable op; decide fiber option    | `docs/io-ops.md` lists each op as: simulate / unsupported / later | done (2026-12-16): `docs/io-ops.md`, `docs/fibers.md`, `docs/main-entry.md` |
 | M1 | Fibers + scheduler + clock; `async`, `await`, `sleep`, mutex, queue | Self-test: 1000 seeds, same seed gives same trace hash | done (2026-12-16): `zig build sim -- --self-test --seeds 1000` passes, same digest in Debug, ReleaseSafe, ReleaseFast |
 | M2 | Disk model + crash/restart                                      | Demo: a naive "write then rename" log loses data under crash, norn finds it | done (2026-12-16): `zig build sim -- --workload log --buggy` fails on the first seed with `AckedRecordLost`; the correct version passes 1000 seeds, with and without swarm faults |
-| M3 | Net model (TCP-like streams) + partitions                       | Demo: echo server + client, faults injected, replay works | |
+| M3 | Net model (TCP-like streams) + partitions                       | Demo: echo server + client, faults injected, replay works | done (2026-12-16): `zig build sim -- --workload echo` runs clients through a partition and a server crash on every seed (1000 pass, also with swarm faults); `--buggy` fails on the first seed and the printed `--seed` command replays it |
 | M4 | Runner: many seeds, swarm, report, replay command, `--trace`    | `zig build sim -- --seeds N` and `--seed X` | |
 | M5 | Launch demo: small replicated KV store with a real bug found by norn | Blog post draft + recorded run | |
 | M6 | Shrinking, macOS, UDP, per-host clock skew                      | After launch | |
