@@ -400,44 +400,6 @@ test "randomness is seeded" {
 
 // ---------------------------------------------------------------------------------------
 
-/// An unchanged `main(std.process.Init)` started inside a simulated host.
-const JuicyMain = struct {
-    fn appMain(init: std.process.Init) !void {
-        const io = init.io;
-        const args = try init.minimal.args.toSlice(init.arena.allocator());
-        var buf: [128]u8 = undefined;
-        var fw = Io.File.stdout().writer(io, &buf);
-        const t0 = Io.Clock.awake.now(io);
-        try io.sleep(.fromSeconds(5), .awake);
-        try fw.interface.print("{s}: slept {f}\n", .{ args[0], t0.durationTo(Io.Clock.awake.now(io)) });
-        try fw.interface.flush();
-    }
-
-    fn runMain(io: Io, gpa: std.mem.Allocator) !void {
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        defer arena.deinit();
-        var environ_map: std.process.Environ.Map = .init(gpa);
-        defer environ_map.deinit();
-        const argv: []const [*:0]const u8 = &.{"app"};
-        try appMain(.{
-            .minimal = .{ .args = .{ .vector = argv }, .environ = .empty },
-            .arena = &arena,
-            .gpa = gpa,
-            .io = io,
-            .environ_map = &environ_map,
-            .preopens = .empty,
-        });
-    }
-};
-
-test "an unchanged juicy main runs on a simulated host" {
-    const w = try World.init(testing.allocator, .{ .hosts = one_host });
-    defer w.deinit();
-    try w.spawn("a", JuicyMain.runMain, .{ w.io("a"), testing.allocator });
-    try w.runFor(.fromSeconds(10));
-    try testing.expectEqualStrings("app: slept 5s\n", w.hosts[0].stdout.items);
-}
-
 test "norn.run passes when every seed passes" {
     try root.run(.{
         .gpa = testing.allocator,

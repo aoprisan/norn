@@ -80,6 +80,24 @@ pub const SpawnError = error{ OutOfMemory, UnknownHost, HostDown };
 pub const CrashError = error{ UnknownHost, HostDown };
 pub const PartitionError = error{UnknownHost};
 pub const RestartError = error{ OutOfMemory, UnknownHost, HostUp };
+pub const SpawnMainError = error{ OutOfMemory, UnknownHost, HostDown, MainRunning };
+
+/// How `spawnMain` starts a program.
+pub const MainOptions = struct {
+    /// argv. Empty means `{ host name }`.
+    args: []const []const u8 = &.{},
+    /// The whole environment. Nothing is inherited from the real process.
+    env: []const EnvVar = &.{},
+    on_error: OnError = .fail,
+
+    pub const EnvVar = struct { name: []const u8, value: []const u8 };
+    pub const OnError = enum {
+        /// An error returned by `main` fails the run with `error.TaskFailed`.
+        fail,
+        /// Like start.zig: "error: Name" on the host's stderr and exit code 1.
+        exit,
+    };
+};
 pub const RunError = error{
     /// A task started with `spawn` returned an error.
     TaskFailed,
@@ -121,6 +139,7 @@ live: std.ArrayList(*Task) = .empty,
 groups: std.ArrayList(*GroupState) = .empty,
 stack_pool: std.ArrayList(fiber.Stack) = .empty,
 next_task_id: u32 = 1,
+next_proc_id: u32 = 1,
 current: ?*Task = null,
 sched_ctx: fiber.Context = undefined,
 failure: ?Failure = null,
@@ -163,6 +182,12 @@ const Host = struct {
     /// False between `crash` and `restart`.
     up: bool = true,
     skew: Skew = .{},
+    /// Owner of each entry of `fds`: a process id, or 0 for none (the scenario, `spawn`).
+    fd_proc: std.ArrayList(u32) = .empty,
+    /// The process started by `spawnMain`, while it runs.
+    main: ?*Process = null,
+    /// Exit code of the last `main` that returned.
+    exit_code: ?u8 = null,
 
     pub fn io(h: *Host) Io {
         return .{ .userdata = h, .vtable = &vtable };
@@ -204,6 +229,8 @@ const Task = struct {
     /// The group this task is blocked awaiting, so a cancel can reach its members.
     awaiting_group: ?*GroupState = null,
     protection: Io.CancelProtection = .unblocked,
+    /// The process this task belongs to (inherited from the task that created it), or 0.
+    proc: u32 = 0,
 
     const Kind = enum { future, group, root };
     const Start = union(enum) {
@@ -320,6 +347,8 @@ pub fn deinit(w: *World) void {
         h.stderr.deinit(gpa);
         h.disk.deinit();
         h.fds.deinit(gpa);
+        h.fd_proc.deinit(gpa);
+        if (h.main) |p| p.destroy(gpa);
     }
     gpa.free(w.hosts);
     w.net.deinit();
@@ -359,8 +388,14 @@ pub fn crash(w: *World, host: []const u8) CrashError!void {
     assert(w.current == null); // called from the scenario, not from a task
     const h = w.hostByName(host) orelse return error.UnknownHost;
     if (!h.up) return error.HostDown;
-    w.killTasks(h);
+    w.killTasks(h, null, null);
     h.fds.clearRetainingCapacity();
+    h.fd_proc.clearRetainingCapacity();
+    // The process dies with the host and leaves no exit code.
+    if (h.main) |p| {
+        h.main = null;
+        p.destroy(w.gpa);
+    }
     w.net.crashHost(h.index);
     h.disk.crash(&w.fault_prng);
     h.cwd = h.disk.root;
@@ -380,6 +415,57 @@ pub fn restart(w: *World, host: []const u8, comptime f: anytype, args: anytype) 
         error.OutOfMemory => return error.OutOfMemory,
         error.UnknownHost, error.HostDown => unreachable,
     };
+}
+
+/// Starts an unchanged `main` as the process of `host`, like start.zig would: `main` may
+/// take nothing, `std.process.Init.Minimal` or `std.process.Init`, and return void, !void,
+/// noreturn, u8 or !u8. norn builds `init` from `opts`, with the host's `Io`, and a `gpa`
+/// and `arena` whose memory is freed when the process ends. Tasks, files and sockets the
+/// process creates belong to it. When `main` returns, they are stopped and closed, and
+/// the exit code goes into the trace and `exitCode`. Called from the scenario.
+pub fn spawnMain(w: *World, host: []const u8, comptime main: anytype, opts: MainOptions) SpawnMainError!void {
+    const h = w.hostByName(host) orelse return error.UnknownHost;
+    if (!h.up) return error.HostDown;
+    if (h.main != null) return error.MainRunning;
+    const MainArgs = struct { p: *Process };
+    const Wrapper = struct {
+        fn start(context: *const anyopaque) void {
+            const a: *const MainArgs = @ptrCast(@alignCast(context));
+            const world = active.?;
+            const code = callMain(world, a.p, main);
+            world.exitProcess(code);
+        }
+    };
+    const p = try Process.create(w.gpa, w.next_proc_id, h.name, opts);
+    errdefer p.destroy(w.gpa);
+    const args: MainArgs = .{ .p = p };
+    const t = try w.createTask(h, .root, std.mem.asBytes(&args), .of(MainArgs), 0, .@"1", .{ .no_result = Wrapper.start });
+    t.proc = p.id;
+    p.task = t.id;
+    p.io = h.io();
+    w.next_proc_id += 1;
+    h.main = p;
+    h.exit_code = null;
+}
+
+/// Brings a crashed host back and starts `main` on it, on the disk the crash left.
+pub fn restartMain(w: *World, host: []const u8, comptime main: anytype, opts: MainOptions) RestartError!void {
+    const h = w.hostByName(host) orelse return error.UnknownHost;
+    if (h.up) return error.HostUp;
+    h.up = true;
+    w.net.restartHost(h.index);
+    w.trace.record(.{ .step = w.step, .time = w.vt, .host = h.index, .task = 0, .kind = .restart, .arg = 0 });
+    w.spawnMain(host, main, opts) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownHost, error.HostDown, error.MainRunning => unreachable,
+    };
+}
+
+/// The exit code of the last `main` that returned on `host`. Null while it runs, after a
+/// crash, or if none was started. Asserts the host exists.
+pub fn exitCode(w: *World, host: []const u8) ?u8 {
+    const h = w.hostByName(host) orelse std.debug.panic("norn: unknown host \"{s}\"", .{host});
+    return h.exit_code;
 }
 
 /// Cuts every host in `a` off from every host in `b`, both ways. Packets between them are
@@ -596,6 +682,7 @@ fn writeEvent(w: *const World, e: Trace.Event, out: *Io.Writer) Io.Writer.Error!
                 .close_dgram => try out.print(" sock={d}", .{id}),
             }
         },
+        .exit => try out.print(" code={d}", .{e.arg}),
         .run, .finish, .timer, .cancel, .clock, .crash, .restart, .heal => {},
     }
     try out.writeByte('\n');
@@ -847,6 +934,7 @@ fn createTask(
         .id = w.next_task_id,
         .host = host,
         .kind = kind,
+        .proc = if (w.current) |c| (if (c.host == host) c.proc else 0) else 0,
         .stack = stack,
         .ctx = fiber.initContext(stack, taskEntry),
         .start = start,
@@ -876,20 +964,27 @@ fn destroyTask(w: *World, t: *Task) void {
     w.freeTask(t);
 }
 
-/// Stops every task of `h` where it is. Their stacks are dropped without unwinding, as a
-/// power loss would; nothing they hold is released except through the crash itself.
-fn killTasks(w: *World, h: *Host) void {
+/// Stops every task of `h` (of process `proc` only, if given; never `keep`) where it is.
+/// Their stacks are dropped without unwinding, as a power loss or a process exit would;
+/// nothing they hold is released except by the caller.
+fn killTasks(w: *World, h: *Host, proc: ?u32, keep: ?*Task) void {
+    const Match = struct {
+        fn of(t: *const Task, host: *Host, p: ?u32, k: ?*Task) bool {
+            if (t.host != host or t == k) return false;
+            return if (p) |x| t.proc == x else true;
+        }
+    };
     var gi = w.groups.items.len;
     while (gi > 0) {
         gi -= 1;
         const g = w.groups.items[gi];
-        if (g.members.items[0].host == h) w.destroyGroup(g);
+        if (Match.of(g.members.items[0], h, proc, keep)) w.destroyGroup(g);
     }
     var i = w.live.items.len;
     while (i > 0) {
         i -= 1;
         const t = w.live.items[i];
-        if (t.host != h) continue;
+        if (!Match.of(t, h, proc, keep)) continue;
         if (t.awaiter) |a| if (a.host != h)
             std.debug.panic("norn: a task on host {s} awaits a task on crashed host {s}", .{ a.host.name, h.name });
         for (w.runnable.items, 0..) |x, j| if (x == t) {
@@ -929,6 +1024,217 @@ fn destroyGroup(w: *World, g: *GroupState) void {
     };
     g.members.deinit(w.gpa);
     w.gpa.destroy(g);
+}
+
+// ---------------------------------------------------------------------------------------
+// Processes (spawnMain)
+// ---------------------------------------------------------------------------------------
+
+/// What start.zig would give `main`, built by norn, and everything that dies with it.
+const Process = struct {
+    id: u32,
+    /// Id of the task running `main`.
+    task: u32 = 0,
+    on_error: MainOptions.OnError,
+    io: Io = undefined,
+    mem: ProcessMemory,
+    arena: std.heap.ArenaAllocator,
+    argv: std.process.Args.Vector,
+    block: std.process.Environ.Block,
+    environ_map: std.process.Environ.Map,
+
+    fn create(gpa: Allocator, id: u32, host_name: []const u8, opts: MainOptions) error{OutOfMemory}!*Process {
+        if (std.process.Args.Vector != []const [*:0]const u8 or std.process.Environ.Block != std.process.Environ.PosixBlock)
+            @compileError("norn: spawnMain builds a POSIX argv and environment block");
+        const p = try gpa.create(Process);
+        p.* = .{
+            .id = id,
+            .on_error = opts.on_error,
+            .mem = .{ .backing = gpa },
+            .arena = undefined,
+            .argv = &.{},
+            .block = .empty,
+            .environ_map = undefined,
+        };
+        errdefer p.destroy(gpa);
+        const a = p.mem.allocator();
+        p.arena = .init(a);
+        p.environ_map = .init(a);
+        const names: []const []const u8 = if (opts.args.len == 0) &.{host_name} else opts.args;
+        const argv = try a.alloc([*:0]const u8, names.len);
+        for (names, argv) |n, *x| x.* = try a.dupeSentinel(u8, n, 0);
+        p.argv = argv;
+        for (opts.env) |e| try p.environ_map.put(e.name, e.value);
+        // The raw block and `environ_map` hold the same variables, as after start.zig.
+        p.block = try p.environ_map.createPosixBlock(a, .{});
+        return p;
+    }
+
+    /// Frees everything the process allocated, arena and leaks included, like an OS
+    /// reclaiming a dead process.
+    fn destroy(p: *Process, gpa: Allocator) void {
+        p.mem.deinit();
+        gpa.destroy(p);
+    }
+};
+
+/// `init.gpa` of a process: forwards to the world's allocator and remembers every live
+/// block, so that a process that exits or crashes leaks nothing into the next seed. The
+/// map is keyed by address, but only to find blocks again; no decision depends on it.
+const ProcessMemory = struct {
+    backing: Allocator,
+    live: std.AutoArrayHashMapUnmanaged(usize, Block) = .empty,
+
+    const Block = struct { len: usize, alignment: Alignment };
+
+    fn allocator(m: *ProcessMemory) Allocator {
+        return .{ .ptr = m, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn deinit(m: *ProcessMemory) void {
+        for (m.live.keys(), m.live.values()) |addr, b| {
+            const ptr: [*]u8 = @ptrFromInt(addr);
+            m.backing.rawFree(ptr[0..b.len], b.alignment, @returnAddress());
+        }
+        m.live.deinit(m.backing);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
+        const m: *ProcessMemory = @ptrCast(@alignCast(ctx));
+        m.live.ensureUnusedCapacity(m.backing, 1) catch return null;
+        const ptr = m.backing.rawAlloc(len, alignment, ra) orelse return null;
+        m.live.putAssumeCapacity(@intFromPtr(ptr), .{ .len = len, .alignment = alignment });
+        return ptr;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ra: usize) bool {
+        const m: *ProcessMemory = @ptrCast(@alignCast(ctx));
+        if (!m.backing.rawResize(memory, alignment, new_len, ra)) return false;
+        m.live.getPtr(@intFromPtr(memory.ptr)).?.len = new_len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const m: *ProcessMemory = @ptrCast(@alignCast(ctx));
+        m.live.ensureUnusedCapacity(m.backing, 1) catch return null;
+        const ptr = m.backing.rawRemap(memory, alignment, new_len, ra) orelse return null;
+        _ = m.live.swapRemove(@intFromPtr(memory.ptr));
+        m.live.putAssumeCapacity(@intFromPtr(ptr), .{ .len = new_len, .alignment = alignment });
+        return ptr;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: Alignment, ra: usize) void {
+        const m: *ProcessMemory = @ptrCast(@alignCast(ctx));
+        assert(m.live.swapRemove(@intFromPtr(memory.ptr)));
+        m.backing.rawFree(memory, alignment, ra);
+    }
+};
+
+/// Calls `main` in the form it declares, as start.zig's `callMain` does, and turns its
+/// result into an exit code as `wrapMain` does.
+fn callMain(w: *World, p: *Process, comptime main: anytype) u8 {
+    const F = @typeInfo(@TypeOf(main)).@"fn";
+    const R = F.return_type.?;
+    const Call = struct {
+        fn invoke(proc: *Process) R {
+            const minimal: std.process.Init.Minimal = .{
+                .args = .{ .vector = proc.argv },
+                .environ = .{ .block = proc.block },
+            };
+            if (F.param_types.len == 0) return main();
+            if (F.param_types.len != 1) @compileError("norn: main takes at most one parameter");
+            if (F.param_types[0].? == std.process.Init.Minimal) return main(minimal);
+            if (F.param_types[0].? != std.process.Init) @compileError("norn: main takes std.process.Init or std.process.Init.Minimal");
+            return main(.{
+                .minimal = minimal,
+                .arena = &proc.arena,
+                .gpa = proc.mem.allocator(),
+                .io = proc.io,
+                .environ_map = &proc.environ_map,
+                .preopens = .empty,
+            });
+        }
+    };
+    const bad_ret = "norn: main must return void, !void, noreturn, u8 or !u8";
+    switch (R) {
+        noreturn => Call.invoke(p),
+        void => {
+            Call.invoke(p);
+            return 0;
+        },
+        u8 => return Call.invoke(p),
+        else => {},
+    }
+    const info = @typeInfo(R);
+    if (info != .error_union) @compileError(bad_ret);
+    switch (info.error_union.payload) {
+        void => {
+            Call.invoke(p) catch |err| return w.mainError(p, @errorName(err));
+            return 0;
+        },
+        u8 => return Call.invoke(p) catch |err| w.mainError(p, @errorName(err)),
+        noreturn => {
+            Call.invoke(p) catch |err| return w.mainError(p, @errorName(err));
+            unreachable;
+        },
+        else => @compileError(bad_ret),
+    }
+}
+
+fn mainError(w: *World, p: *Process, name: []const u8) u8 {
+    switch (p.on_error) {
+        .fail => w.fail(name),
+        .exit => {
+            // What start.zig's default log function prints before exiting with 1.
+            const h = w.current.?.host;
+            const start_len = h.stderr.items.len;
+            appendAll(w.gpa, &h.stderr, "error: ");
+            appendAll(w.gpa, &h.stderr, name);
+            appendAll(w.gpa, &h.stderr, "\n");
+            var hasher: std.hash.Wyhash = .init(2);
+            hasher.update(h.stderr.items[start_len..]);
+            w.record(w.current.?, .output, hasher.final());
+        },
+    }
+    return 1;
+}
+
+/// The end of the current task's process: its other tasks stop, its handles close, its
+/// memory is freed, and the exit code is recorded. Runs on the `main` task, which then
+/// finishes normally.
+fn exitProcess(w: *World, code: u8) void {
+    const t = w.current.?;
+    const h = t.host;
+    const p = h.main.?;
+    assert(p.task == t.id);
+    w.killTasks(h, p.id, t);
+    for (h.fds.items, h.fd_proc.items, 0..) |slot, owner, i| {
+        const x = slot orelse continue;
+        if (owner != p.id) continue;
+        const fd: Io.File.Handle = @intCast(i + first_fd);
+        switch (x) {
+            .file => |f| recordDisk(h, .close, f.node),
+            .listener => |l| w.net.closeListener(l, w.vt),
+            .stream => |e| {
+                recordNet(h, .close, e.conn.id, 0);
+                w.net.close(e, w.vt);
+            },
+            .dgram => |d| {
+                recordNet(h, .close_dgram, d.id, 0);
+                w.net.closeDgram(d);
+            },
+        }
+        closeFd(h, fd);
+    }
+    w.netNotify();
+    // A killed task may have held the stderr lock. Only safe to reset with nobody left.
+    for (w.live.items) |x| {
+        if (x.host == h and x != t) break;
+    } else h.stderr_mutex = .init;
+    h.exit_code = code;
+    w.record(t, .exit, code);
+    h.main = null;
+    p.destroy(w.gpa);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1152,11 +1458,14 @@ fn openFile(h: *Host, x: Handle) Io.File.Handle {
 }
 
 fn openFd(h: *Host, x: Fd) Io.File.Handle {
-    for (h.fds.items, 0..) |*slot, i| if (slot.* == null) {
+    const owner: u32 = if (h.world.current) |t| (if (t.host == h) t.proc else 0) else 0;
+    for (h.fds.items, h.fd_proc.items, 0..) |*slot, *proc, i| if (slot.* == null) {
         slot.* = x;
+        proc.* = owner;
         return @intCast(i + first_fd);
     };
     h.fds.append(h.world.gpa, x) catch @panic("norn: out of memory");
+    h.fd_proc.append(h.world.gpa, owner) catch @panic("norn: out of memory");
     return @intCast(h.fds.items.len - 1 + first_fd);
 }
 

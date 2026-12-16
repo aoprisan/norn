@@ -40,43 +40,53 @@ There is **no hook** to replace the `Io` or `gpa` that start.zig creates. `std.O
 (`std.zig:121-235`) has no such option. This does not matter for norn, because norn
 never goes through `start.zig` for the program under test: it calls `main` itself.
 
-## Proposed driver (inside norn, sketch)
+## The driver: `World.spawnMain` (0.1.0)
+
+The sketch from M0 is now public API (`src/World.zig`, "Processes"):
 
 ```zig
-fn runHostMain(host: *Host, comptime main: anytype) u8 {
-    var arena: std.heap.ArenaAllocator = .init(host.gpa);
-    defer arena.deinit();
-    const init: std.process.Init = .{
-        .minimal = .{ .args = .{ .vector = host.argv }, .environ = host.environ_block },
-        .arena = &arena,
-        .gpa = host.gpa,
-        .io = host.io(), // norn's Io for this host
-        .environ_map = &host.environ_map,
-        .preopens = .empty,
-    };
-    return exitCode(main(init)); // same rules as start.zig wrapMain
-}
+try w.spawnMain("srv", app.main, .{
+    .args = &.{ "app", "--port", "8080" },   // empty: { host name }
+    .env = &.{.{ .name = "K", .value = "v" }}, // the whole environment
+    .on_error = .fail,                         // or .exit
+});
+try w.restartMain("srv", app.main, .{});       // after w.crash("srv")
+const code: ?u8 = w.exitCode("srv");
 ```
 
-- Pick the call form at comptime from `@typeInfo(@TypeOf(main)).@"fn".params`, as
-  start.zig does, so all three `main` forms work.
-- Build `environ` from the host's env with `Environ.Map.createPosixBlock`
-  (`process/Environ.zig:381`), so code that reads the raw block sees the same values as
-  `environ_map`.
-- `gpa` per host: a `DebugAllocator` (leak checking per host, reported when the host
-  exits or crashes) or a norn allocator that can inject `OutOfMemory` as a fault (later).
-  Allocator addresses must not affect behaviour; that is the program's responsibility.
-- `Args.Vector` is `[]const u16` on Windows. norn targets Linux/macOS first, so this is
-  fine for now.
-- The run starts as a fiber (`world.spawn(host, ...)`), so `main` can block on any `Io`
-  op. Its return value becomes the host's exit status in the trace. `world.restart`
-  calls the same function again on the surviving disk.
-- The app is imported as a module (`@import("app")`), so its `pub fn main` is just a
-  function. Any `std_options` declared in the app's root file are **ignored**, since
-  root is norn's runner or the test runner. This is worth documenting for users.
-
-The sketch is based on a driver that was compiled and run during M0 on 0.16.0 and 0.17.1, with
-`std.Io.Threaded` standing in for norn's `Io`.
+- **Main forms.** The call form is picked at comptime from the parameter type, as in
+  `callMain` (`start.zig:786`): `main()`, `main(Init.Minimal)`, `main(Init)`. The return
+  type is turned into an exit code as in `wrapMain` (`start.zig:840`): void is 0, u8 is
+  itself, noreturn never exits. An error fails the run with `error.TaskFailed` (the
+  default, `.on_error = .fail`, so a test sees it), or with `.on_error = .exit` writes
+  `error: Name` to the host's stderr and exits 1, like start.zig without the error return
+  trace.
+- **`Init` fields.** `minimal.args.vector` is a null-terminated argv built from
+  `opts.args`. `minimal.environ.block` is made with `Environ.Map.createPosixBlock`
+  (`process/Environ.zig:381`) from the same map that is passed as `environ_map`, so both
+  views agree. Nothing from the real process environment is inherited. `io` is the
+  host's `Io`. `preopens` is `.empty`.
+- **Memory.** `gpa` is a per-process allocator over the world's allocator that tracks
+  every live block; `arena` is an `ArenaAllocator` over it. When the process ends
+  (return, crash, or `World.deinit`) everything still allocated is freed, so a program
+  that leaks, as programs that exit often do, does not leak into the next seed or fail
+  `std.testing.allocator`. There is no leak report yet.
+- **Ownership.** Tasks inherit the process of the task that creates them (`io.async`,
+  `io.concurrent`, groups, `Select`). Files, directories and sockets belong to the
+  process of the task that opened them. Tasks started with `World.spawn`, and handles
+  opened from the scenario, belong to no process.
+- **Exit.** When `main` returns, its other tasks stop where they are (stacks dropped,
+  no unwinding, as with `exit`), its open handles close (peers see their streams end,
+  listeners stop accepting), its memory is freed, and an `exit` event with the code is
+  recorded in the trace (`<host> task=N exit code=C` in `--trace` output).
+- **Crash.** `crash` ends the process with the host: no exit code (`exitCode` is null).
+  `restartMain` brings the host back and starts `main` again on the surviving disk.
+- **One main per host.** `spawnMain` on a host whose main still runs returns
+  `error.MainRunning`. After it returned, the host can start another one.
+- **Std options.** The app is imported as a module (`@import("app")`), so its `pub fn
+  main` is just a function. Any `std_options` declared in the app's root file are
+  **ignored**: root is the test runner (or your sim binary), not the app.
+- `Args.Vector` is `[]const u16` on Windows; `spawnMain` is a compile error there.
 
 ## Under `zig build test`
 
@@ -86,15 +96,57 @@ The test runner recreates it and `testing.allocator` for **every test**
 global: each `norn.run(...)` creates its own `World` and per-host `Io` values inside the
 test. The program under test never sees `std.testing.io`.
 
-## What escapes `init` (needs a decision)
+## What escapes `init`
 
-| What | Where | Effect inside norn | Proposed handling |
+A program inside norn must reach the outside only through `init` (and the `Io` it
+carries). These parts of std are reached globally instead, so norn cannot see them:
+
+| What | Where | Effect inside norn | What to do |
 |---|---|---|---|
-| `std.process.exit`, `fatal`, `abort`, `cleanExit` | `process.zig:648, 698, 808, 865` | Real `exit_group`: kills the whole simulation, all hosts | Document as forbidden in simulated code. Cannot be intercepted without a linker trick. `cleanExit` only exits in non-debug builds. |
-| `std.debug.print`, `std.log` default, panics, stack traces | all use `std.Options.debug_io` (`std.zig:228`) | Real stderr. Harmless for determinism, but not attributed to a host | norn's runner root sets `std_options.logFn` to tag log lines with the current host/step and route them into the trace. `debug.print` stays real stderr (useful for debugging norn itself). |
-| `Dir.cwd()` | `AT.FDCWD` unless root sets `std_options_cwd` (`Io/Dir.zig:88`) | Fine | norn treats `AT.FDCWD` as "this host's cwd". No override needed. |
+| `std.process.exit`, `fatal`, `abort`, `cleanExit` | `process.zig:648, 698, 808, 865` | Real `exit_group`: kills the whole test process, all hosts and all seeds | Return from `main` instead (with a `u8` code). Cannot be intercepted without a linker trick. `cleanExit` only exits in non-debug builds. |
+| `std.Thread.spawn` (and `getCpuCount`, `getCurrentId`, `Thread.Pool`) | not `Io` | Real threads run outside the scheduler: breaks determinism, and their `Io` calls race with the scheduler's state | Use `io.async`, `io.concurrent` or `Io.Group`. |
+| `std.debug.print`, `std.log` default, panics, stack traces | `std.Options.debug_io` (`std.zig:228`) | Real stderr, not attributed to a host. Under `zig build test`, the test runner counts every `std.log.err` and fails the run if any was logged | Fine for debugging; write program output through `io` (`File.stdout()`), which norn captures per host. |
+| `std_options` of the app | root file declarations | Ignored: the root file is the test runner or the sim binary | Set options in the root of the test or sim binary if needed. They apply to every host. |
+| C code (libc calls, SQLite, any linked C library) | the library's own syscalls | Invisible to norn: real files, real sockets, real time, real threads | See "C code" below. |
+| `Dir.cwd()` | `AT.FDCWD` unless root sets `std_options_cwd` (`Io/Dir.zig:88`) | Fine | norn treats `AT.FDCWD` as this host's cwd. |
 | `File.stdin/stdout/stderr()` | fds 0/1/2 (`Io/File.zig:91-123`) | Fine: all writes go through `io` | norn maps fds 0/1/2 per host. |
-| `std.Thread.spawn` (and `getCpuCount`, `getCurrentId`) | not `Io` | Real threads: breaks determinism | Forbidden in simulated code. Detect where possible (see `io-ops.md`). |
 
 Note: the `std_options_*` root declarations are global, not per host. Anything that has to
 be per host must go through `Io`.
+
+## C code
+
+norn simulates `std.Io`. C libraries do not use it: SQLite, libcurl, OpenSSL's socket
+BIOs and anything else linked through `@cImport` call libc, which makes its own
+syscalls. norn never sees those calls, so they hit the real disk and network, read the
+real clock and may start real threads. Nothing breaks loudly; the simulation is just no
+longer deterministic, and faults and crashes do not reach that state. A crash in norn
+does not roll back a real SQLite file.
+
+Pure computation in C (a parser, a hash, a codec) is fine: it does no I/O.
+
+Workarounds for a C database:
+
+1. **In memory.** Open SQLite with `":memory:"` (or `SQLITE_OMIT_*` builds without file
+   I/O). The data is part of the process and dies with it, which matches `crash`. Good
+   enough when the test is about the code around the database, not durability.
+2. **A VFS that goes through `std.Io` files.** SQLite routes every file operation through
+   a `sqlite3_vfs`. A Zig VFS can implement it with `std.Io.File` and `std.Io.Dir` on
+   the host's `Io`, so norn's disk model (torn writes, lost unsynced data, crash) applies
+   to the database file. Sketch only, not built:
+
+   ```zig
+   // xOpen   -> Dir.cwd().openFile(io, ...) / createFile(io, ...) on the host
+   // xRead   -> file.readPositional(io, ...)   short read: zero-fill, SQLITE_IOERR_SHORT_READ
+   // xWrite  -> file.writePositional(io, ...)
+   // xSync   -> file.sync(io)                  the only point where data survives a crash
+   // xTruncate, xFileSize -> file.setLength / file.stat
+   // xLock / xUnlock      -> file.lock(io, ...) (one process per host, so shared/exclusive is enough)
+   // xSleep, xCurrentTime -> io.sleep, Io.Clock.real.now(io)
+   // xRandomness          -> io.random
+   ```
+
+   The `Io` has to reach the VFS callbacks: store it in the `sqlite3_file` subclass at
+   `xOpen` time, from a pointer registered with the VFS (`pAppData`). SQLite's own
+   threads must stay off (`SQLITE_THREADSAFE=0`), and its WAL shared memory (`xShmMap`)
+   is easiest to avoid with `journal_mode=DELETE` or `locking_mode=EXCLUSIVE`.

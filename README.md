@@ -41,6 +41,102 @@ from the environment you pass it, so `NORN_SEED=0x... zig build test` replays a 
 > shrinking, and the launch demo below. Tested on Linux x86_64 and aarch64 (under qemu, same digests);
 > macOS builds but is untested at runtime. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
 
+## Use it in your project
+
+norn is a regular Zig package. Fetch it (pin a release tag or a commit):
+
+```
+zig fetch --save git+https://github.com/aoprisan/norn#v0.1.0
+```
+
+That adds an entry like this to your `build.zig.zon`:
+
+```zig
+.dependencies = .{
+    .norn = .{
+        .url = "git+https://github.com/aoprisan/norn#v0.1.0",
+        .hash = "norn-0.1.0-...", // filled in by zig fetch
+    },
+},
+```
+
+Wire the module into your tests in `build.zig`:
+
+```zig
+const norn = b.dependency("norn", .{ .target = target, .optimize = optimize }).module("norn");
+const sim_tests = b.addTest(.{ .root_module = b.createModule(.{
+    .root_source_file = b.path("src/sim_test.zig"),
+    .target = target,
+    .optimize = optimize,
+    .imports = &.{.{ .name = "norn", .module = norn }},
+}) });
+b.step("test", "Run tests").dependOn(&b.addRunArtifact(sim_tests).step);
+```
+
+A minimal test, `src/sim_test.zig`:
+
+```zig
+const std = @import("std");
+const norn = @import("norn");
+
+fn server(io: std.Io) !void {
+    try io.sleep(.fromMilliseconds(10), .awake);
+}
+
+fn scenario(w: *norn.World) !void {
+    try w.spawn("a", server, .{w.io("a")});
+    try w.runFor(.fromSeconds(1));
+}
+
+test "a scenario runs under norn" {
+    try norn.run(.{
+        .gpa = std.testing.allocator,
+        .hosts = &.{"a"},
+        .seeds = .{ .count = 200 },
+        .environ = std.testing.environ, // lets NORN_SEED=0x... pick one seed
+    }, scenario);
+}
+```
+
+`norn.run` runs the scenario once per seed and, on a failure, prints the seed and how to
+replay it: `NORN_SEED=0x... zig build test`. (Zig caches a passing test run but never a
+failed one, so the replay runs again.)
+
+### Run an unchanged `main`
+
+`World.spawnMain` starts a program's `main` as the process of a host, with an
+`std.process.Init` that norn builds: your args and environment, the host's `Io`, and a
+`gpa` and `arena` that are freed when the process ends.
+
+```zig
+const app = @import("my_app"); // the app's root file, imported as a module
+
+fn scenario(w: *norn.World) !void {
+    try w.spawnMain("srv", app.main, .{
+        .args = &.{ "my_app", "--port", "8080" },
+        .env = &.{.{ .name = "LOG", .value = "debug" }},
+    });
+    try w.runFor(.fromSeconds(30));
+    try w.crash("srv");
+    try w.restartMain("srv", app.main, .{}); // same disk, new process
+    try w.runFor(.fromSeconds(30));
+    // w.exitCode("srv") is the code main returned, or null while it runs
+}
+```
+
+Every form start.zig accepts works: `main()`, `main(Init.Minimal)` or `main(Init)`,
+returning void, `!void`, `noreturn`, `u8` or `!u8`. The exit code goes into the trace.
+An error from `main` fails the run; pass `.on_error = .exit` to get start.zig's
+behaviour instead (`error: Name` on the host's stderr, exit code 1). When `main` returns,
+the tasks it started stop and the files and sockets it left open close, as when a real
+process exits.
+
+Some things escape `init` and norn cannot catch them: `std.process.exit` (and `fatal`,
+`abort`) ends the whole test process, `std.Thread.spawn` starts real threads,
+`std.debug.print` and the default `std.log` write to the real stderr, and the app's
+`std_options` are ignored, since the root file is the test runner, not the app.
+[docs/main-entry.md](docs/main-entry.md) has the details.
+
 ## Why
 
 The idea is not new: FoundationDB, TigerBeetle (VOPR) and Antithesis showed that
@@ -99,6 +195,11 @@ stale read happens. [docs/blog-draft.md](docs/blog-draft.md) is the launch post 
 - Not a fuzzer for input bytes (use Zig's built-in fuzzer for that; the two combine well).
 - No real I/O ever escapes the simulation. An operation norn does not model is a loud panic,
   never a silent passthrough to the OS.
+- Not for C code that does its own I/O. norn sees only `std.Io`. A C library (SQLite,
+  libcurl, ...) makes its own syscalls, which go to the real OS: not simulated, not
+  deterministic, not crashed with the host. Use an in-memory database in simulation, or
+  route the library's file access through `std.Io` (for SQLite, a VFS on `std.Io.File`).
+  [docs/main-entry.md](docs/main-entry.md#c-code) sketches it.
 
 ## Requirements
 
