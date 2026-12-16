@@ -49,6 +49,14 @@ mode: Mode,
 hasher: std.hash.Wyhash,
 count: u64 = 0,
 ring: [ring_len]Event = undefined,
+/// Sees every event as it is recorded (the full trace, for `--trace`). It must not touch
+/// the simulation: it observes, it never feeds anything back.
+sink: ?Sink = null,
+
+pub const Sink = struct {
+    context: *anyopaque,
+    emit: *const fn (context: *anyopaque, e: Event) void,
+};
 
 pub fn init(mode: Mode, seed: u64) Trace {
     return .{ .mode = mode, .hasher = .init(seed) };
@@ -66,6 +74,7 @@ pub fn record(t: *Trace, e: Event) void {
     t.hasher.update(&buf);
     if (t.mode == .ring) t.ring[t.count % ring_len] = e;
     t.count += 1;
+    if (t.sink) |k| k.emit(k.context, e);
 }
 
 pub fn hash(t: *const Trace) u64 {

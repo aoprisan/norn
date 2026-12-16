@@ -1,17 +1,29 @@
-//! The simulation runner. Until M4 it runs built-in workloads:
+//! The simulation runner. Until programs can be started unchanged (see
+//! `docs/main-entry.md`), it runs built-in workloads:
 //!
 //!   bank   (M1) worker pool, queue, mutex, timeouts over three hosts   src/sim/bank.zig
 //!   log    (M2) a file replaced by write + rename, crashed and restarted  src/sim/log.zig
 //!   echo   (M3) clients stream records to a server through a partition   src/sim/echo.zig
 //!               and a server crash
 //!
-//!   norn-sim [--workload bank|log|echo] --seeds N   run N seeds
-//!   norn-sim --seed 0xX                        run one seed and print a summary
-//!   norn-sim --self-test                       run every seed twice; trace hashes must match
-//!   norn-sim --buggy                           the workload's known bug (to see it found
-//!                                              and replayed)
-//!   norn-sim --expect-failure                  succeed only if some seed fails (CI check
-//!                                              that norn finds the --buggy bug)
+//! Seeds:
+//!   --seeds N            run N seeds (default 100), from the default first seed
+//!   --random             ... from a random first seed instead (printed)
+//!   --seed X             run one seed and print a summary. NORN_SEED=X does the same.
+//! Faults and checks:
+//!   --faults none|swarm  swarm: each seed draws its own disk and network fault mix
+//!   --buggy              the workload's known bug, to see it found and replayed
+//!   --self-test          run every seed twice; trace hashes must match
+//!   --expect-failure     succeed only if some seed fails (CI: the --buggy bug is found)
+//! Output:
+//!   --trace PATH         write the full trace to PATH: of the one seed with --seed, else
+//!                        of the first failing seed, run again (and checked to fail the
+//!                        same way)
+//!   --keep-going         do not stop at the first failure; list every failing seed
+//!   --verbose            one line per seed
+//!
+//! Exit status: 0 all seeds passed (or, with --expect-failure, one failed), 1 a seed
+//! failed, 2 bad arguments.
 
 const std = @import("std");
 const Io = std.Io;
@@ -26,51 +38,89 @@ const Options = struct {
     workload: Workload = .bank,
     seeds: norn.Seeds = .{ .count = 100 },
     one_seed: bool = false,
+    random: bool = false,
     self_test: bool = false,
     faults: norn.Faults = .none,
     buggy: bool = false,
     expect_failure: bool = false,
+    trace_path: ?[]const u8 = null,
+    keep_going: bool = false,
+    verbose: bool = false,
 };
 
-fn parseArgs(args: []const []const u8, out: *Io.Writer) !Options {
+const usage_text =
+    \\usage: norn-sim [--workload bank|log|echo] [--seeds N] [--random] [--seed X]
+    \\                [--faults none|swarm] [--buggy] [--self-test] [--expect-failure]
+    \\                [--trace PATH] [--keep-going] [--verbose]
+    \\NORN_SEED=X in the environment is the same as --seed X.
+    \\
+;
+
+const Flag = enum {
+    @"--seeds",
+    @"--seed",
+    @"--random",
+    @"--self-test",
+    @"--buggy",
+    @"--expect-failure",
+    @"--workload",
+    @"--faults",
+    @"--trace",
+    @"--keep-going",
+    @"--verbose",
+};
+
+fn parseArgs(args: []const []const u8, env_seed: ?[]const u8, out: *Io.Writer) !Options {
     var o: Options = .{};
+    if (env_seed) |text| {
+        o.seeds = .{ .first = parseSeed(text) orelse {
+            try out.print("NORN_SEED is not a seed: {s}\n", .{text});
+            return error.Usage;
+        }, .count = 1 };
+        o.one_seed = true;
+    }
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
-        const a = args[i];
-        if (std.mem.eql(u8, a, "--seeds")) {
-            i += 1;
-            if (i >= args.len) return usage(out);
-            o.seeds.count = std.fmt.parseInt(u32, args[i], 0) catch return usage(out);
-        } else if (std.mem.eql(u8, a, "--seed")) {
-            i += 1;
-            if (i >= args.len) return usage(out);
-            o.seeds = .{ .first = std.fmt.parseInt(u64, args[i], 0) catch return usage(out), .count = 1 };
-            o.one_seed = true;
-        } else if (std.mem.eql(u8, a, "--self-test")) {
-            o.self_test = true;
-        } else if (std.mem.eql(u8, a, "--buggy")) {
-            o.buggy = true;
-        } else if (std.mem.eql(u8, a, "--expect-failure")) {
-            o.expect_failure = true;
-        } else if (std.mem.eql(u8, a, "--workload")) {
-            i += 1;
-            if (i >= args.len) return usage(out);
-            o.workload = std.meta.stringToEnum(Workload, args[i]) orelse return usage(out);
-        } else if (std.mem.eql(u8, a, "--faults")) {
-            i += 1;
-            if (i >= args.len) return usage(out);
-            o.faults = std.meta.stringToEnum(norn.Faults, args[i]) orelse return usage(out);
-        } else if (std.mem.eql(u8, a, "--trace")) {
-            try out.writeAll("--trace: trace files arrive in M4; the report printed on failure has the trace tail\n");
-            return error.Usage;
-        } else return usage(out);
+        const flag = std.meta.stringToEnum(Flag, args[i]) orelse return usage(out);
+        switch (flag) {
+            .@"--random" => o.random = true,
+            .@"--self-test" => o.self_test = true,
+            .@"--buggy" => o.buggy = true,
+            .@"--expect-failure" => o.expect_failure = true,
+            .@"--keep-going" => o.keep_going = true,
+            .@"--verbose" => o.verbose = true,
+            .@"--seeds", .@"--seed", .@"--workload", .@"--faults", .@"--trace" => {
+                i += 1;
+                if (i >= args.len) return usage(out);
+                const v = args[i];
+                switch (flag) {
+                    .@"--seeds" => o.seeds.count = std.fmt.parseInt(u32, v, 0) catch return usage(out),
+                    .@"--seed" => {
+                        o.seeds = .{ .first = parseSeed(v) orelse return usage(out), .count = 1 };
+                        o.one_seed = true;
+                    },
+                    .@"--workload" => o.workload = std.meta.stringToEnum(Workload, v) orelse return usage(out),
+                    .@"--faults" => o.faults = std.meta.stringToEnum(norn.Faults, v) orelse return usage(out),
+                    .@"--trace" => o.trace_path = v,
+                    else => unreachable,
+                }
+            },
+        }
+    }
+    if (o.one_seed and o.random) {
+        try out.writeAll("--random picks the first of many seeds; it does not go with --seed or NORN_SEED\n");
+        return error.Usage;
     }
     return o;
 }
 
+fn parseSeed(text: []const u8) ?u64 {
+    const s = std.fmt.parseInt(u64, text, 0) catch return null;
+    return if (s == 0) null else s; // 0 means "pick one" to World; a run must name its seed
+}
+
 fn usage(out: *Io.Writer) error{ Usage, WriteFailed } {
-    try out.writeAll("usage: norn-sim [--workload bank|log|echo] [--seeds N] [--seed X] [--self-test] " ++
-        "[--faults none|swarm] [--buggy] [--expect-failure]\n");
+    try out.writeAll(usage_text);
     return error.Usage;
 }
 
@@ -81,70 +131,184 @@ pub fn main(init: std.process.Init) !u8 {
     defer out.flush() catch {};
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const opts = parseArgs(args, out) catch |err| switch (err) {
+    var opts = parseArgs(args, init.environ_map.get("NORN_SEED"), out) catch |err| switch (err) {
         error.Usage => return 2,
         else => |e| return e,
     };
-    return switch (opts.workload) {
-        inline else => |wl| runSeeds(wl, init.gpa, opts, out),
+    if (opts.random) {
+        // Real entropy, outside the simulation; the seed is printed, so the run replays.
+        var bytes: [8]u8 = undefined;
+        init.io.random(&bytes);
+        opts.seeds.first = std.mem.readInt(u64, &bytes, .little) | 1;
+        try out.print("first seed 0x{x:0>16} (random)\n", .{opts.seeds.first});
+    }
+    const r: Runner = .{ .gpa = init.gpa, .io = init.io, .opts = opts, .out = out };
+    const status = switch (opts.workload) {
+        inline else => |wl| r.runSeeds(wl),
+    } catch |err| switch (err) {
+        // stdout closed (e.g. piped into `head`): nothing more to say.
+        error.WriteFailed => return 1,
+        error.TraceFile => return 2,
+        else => |e| return e,
     };
+    return status;
 }
 
-fn runSeeds(comptime wl: Workload, gpa: std.mem.Allocator, opts: Options, out: *Io.Writer) !u8 {
-    const W = switch (wl) {
+fn WorkloadOf(comptime wl: Workload) type {
+    return switch (wl) {
         .bank => bank,
         .log => log,
         .echo => echo,
     };
-    W.buggy = opts.buggy;
-    var digest: std.hash.Wyhash = .init(0);
-    for (0..opts.seeds.count) |i| {
-        const seed = opts.seeds.get(@intCast(i));
-        const runs: usize = if (opts.self_test) 2 else 1;
-        var hashes: [2]u64 = undefined;
-        for (hashes[0..runs]) |*h| {
-            const w = try norn.World.init(gpa, .{ .seed = seed, .hosts = W.hosts, .faults = opts.faults });
-            defer w.deinit();
-            W.scenario(w) catch |err| {
-                try out.print("seed 0x{x:0>16} FAIL: error.{t}: ", .{ seed, err });
-                try W.summary(out);
-                try out.writeByte('\n');
-                try w.writeReport(out);
-                try out.print("replay: zig build sim -- --workload {t} --seed 0x{x:0>16}{s}{s}\n", .{
-                    wl,
-                    seed,
-                    if (opts.faults == .swarm) " --faults swarm" else "",
-                    if (opts.buggy) " --buggy" else "",
-                });
+}
+
+const Outcome = struct { hash: u64, err: ?anyerror };
+
+const Runner = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    opts: Options,
+    out: *Io.Writer,
+
+    const Report = enum { none, line, full };
+
+    /// Runs one seed. On failure, prints what `report` asks for.
+    fn runOne(r: Runner, comptime wl: Workload, seed: u64, trace_out: ?*Io.Writer, report: Report) !Outcome {
+        const W = WorkloadOf(wl);
+        const w = try norn.World.init(r.gpa, .{
+            .seed = seed,
+            .hosts = W.hosts,
+            .faults = r.opts.faults,
+            .trace_out = trace_out,
+        });
+        defer w.deinit();
+        const err: ?anyerror = if (W.scenario(w)) |_| null else |e| e;
+        if (err) |e| if (report != .none) {
+            try r.out.print("seed 0x{x:0>16} FAIL: error.{t}: ", .{ seed, e });
+            try W.summary(r.out);
+            try r.out.writeByte('\n');
+            if (report == .full) try w.writeReport(r.out);
+        };
+        return .{ .hash = w.traceHash(), .err = err };
+    }
+
+    fn replayCommand(r: Runner, comptime wl: Workload, seed: u64) !void {
+        try r.out.print("replay: zig build sim -- --workload {t} --seed 0x{x:0>16}{s}{s} --trace trace-0x{x:0>16}.log\n", .{
+            wl,
+            seed,
+            if (r.opts.faults == .swarm) " --faults swarm" else "",
+            if (r.opts.buggy) " --buggy" else "",
+            seed,
+        });
+    }
+
+    /// Runs `seed` with the full trace going to the file at `path`.
+    fn writeTrace(r: Runner, comptime wl: Workload, seed: u64, path: []const u8) !Outcome {
+        const file = Io.Dir.cwd().createFile(r.io, path, .{}) catch |err| {
+            try r.out.print("--trace: cannot create {s}: error.{t}\n", .{ path, err });
+            return error.TraceFile;
+        };
+        defer file.close(r.io);
+        var buf: [64 * 1024]u8 = undefined;
+        var tw = file.writer(r.io, &buf);
+        const t = &tw.interface;
+        try t.print("# norn trace: workload {t}, seed 0x{x:0>16}, faults {t}{s}\n", .{
+            wl, seed, r.opts.faults, if (r.opts.buggy) ", buggy" else "",
+        });
+        try t.writeAll("# step, virtual time, host, task, event\n");
+        const o = try r.runOne(wl, seed, t, .none);
+        if (o.err) |err| {
+            try t.print("# FAIL: error.{t}\n", .{err});
+        } else try t.writeAll("# ok\n");
+        try t.print("# trace hash 0x{x:0>16}\n", .{o.hash});
+        t.flush() catch {
+            try r.out.print("--trace: writing {s} failed: error.{t}\n", .{ path, tw.err.? });
+            return error.TraceFile;
+        };
+        try r.out.print("trace written to {s}\n", .{path});
+        return o;
+    }
+
+    fn runSeeds(r: Runner, comptime wl: Workload) !u8 {
+        const W = WorkloadOf(wl);
+        W.buggy = r.opts.buggy;
+        const out = r.out;
+        const opts = r.opts;
+
+        if (opts.one_seed) {
+            const seed = opts.seeds.first;
+            const o = if (opts.trace_path) |p| try r.writeTrace(wl, seed, p) else try r.runOne(wl, seed, null, .full);
+            if (opts.self_test) {
+                const again = try r.runOne(wl, seed, null, .none);
+                if (again.hash != o.hash) return r.notDeterministic(seed, o.hash, again.hash);
+            }
+            if (o.err != null) {
+                // The traced run reports nothing on stdout; the untraced one does.
+                if (opts.trace_path != null) _ = try r.runOne(wl, seed, null, .full);
+                try r.replayCommand(wl, seed);
+                return if (opts.expect_failure) 0 else 1;
+            }
+            try out.print("seed 0x{x:0>16} ok: ", .{seed});
+            try W.summary(out);
+            try out.print(", trace hash 0x{x:0>16}\n", .{o.hash});
+            return if (opts.expect_failure) 1 else 0;
+        }
+
+        var digest: std.hash.Wyhash = .init(0);
+        var failed: u32 = 0;
+        var listed: [20]u64 = undefined;
+        for (0..opts.seeds.count) |i| {
+            const seed = opts.seeds.get(@intCast(i));
+            const o = try r.runOne(wl, seed, null, if (failed == 0) .full else .line);
+            if (opts.self_test) {
+                const again = try r.runOne(wl, seed, null, .none);
+                if (again.hash != o.hash) return r.notDeterministic(seed, o.hash, again.hash);
+            }
+            if (o.err == null) {
+                if (opts.verbose) {
+                    try out.print("seed 0x{x:0>16} ok: ", .{seed});
+                    try W.summary(out);
+                    try out.writeByte('\n');
+                }
+                var le: [8]u8 = undefined;
+                std.mem.writeInt(u64, &le, o.hash, .little);
+                digest.update(&le);
+                continue;
+            }
+            if (failed < listed.len) listed[failed] = seed;
+            failed += 1;
+            if (failed == 1) {
+                if (opts.trace_path) |p| {
+                    // Doubles as a replay check: the traced run must fail the same way.
+                    const again = try r.writeTrace(wl, seed, p);
+                    if (again.hash != o.hash) return r.notDeterministic(seed, o.hash, again.hash);
+                }
+                try r.replayCommand(wl, seed);
                 if (opts.expect_failure) {
                     try out.print("found the expected failure after {d} seed(s)\n", .{i + 1});
                     return 0;
                 }
-                return 1;
-            };
-            h.* = w.traceHash();
-            if (opts.one_seed and h == &hashes[0]) {
-                try out.print("seed 0x{x:0>16} ok: ", .{seed});
-                try W.summary(out);
-                try out.print(", trace hash 0x{x:0>16}\n", .{h.*});
             }
+            if (!opts.keep_going) return 1;
         }
-        if (opts.self_test and hashes[0] != hashes[1]) {
-            try out.print("seed 0x{x:0>16} NOT DETERMINISTIC: trace hash 0x{x:0>16} then 0x{x:0>16}\n", .{
-                seed, hashes[0], hashes[1],
-            });
+        if (failed > 0) {
+            try out.print("{d} of {d} seeds failed:", .{ failed, opts.seeds.count });
+            for (listed[0..@min(failed, listed.len)]) |s| try out.print(" 0x{x:0>16}", .{s});
+            try out.writeAll(if (failed > listed.len) " ...\n" else "\n");
             return 1;
         }
-        var le: [8]u8 = undefined;
-        std.mem.writeInt(u64, &le, hashes[0], .little);
-        digest.update(&le);
+        if (opts.expect_failure) {
+            try out.print("{d} seeds passed, but a failure was expected\n", .{opts.seeds.count});
+            return 1;
+        }
+        try out.print("{d} seeds ok{s}, digest 0x{x:0>16}\n", .{
+            opts.seeds.count, if (opts.self_test) " (each run twice, trace hashes equal)" else "", digest.final(),
+        });
+        return 0;
     }
-    if (opts.expect_failure) {
-        try out.print("{d} seeds passed, but a failure was expected\n", .{opts.seeds.count});
+
+    fn notDeterministic(r: Runner, seed: u64, a: u64, b: u64) !u8 {
+        try r.out.print("seed 0x{x:0>16} NOT DETERMINISTIC: trace hash 0x{x:0>16} then 0x{x:0>16}\n", .{ seed, a, b });
         return 1;
     }
-    try out.print("{d} seeds ok{s}, digest 0x{x:0>16}\n", .{
-        opts.seeds.count, if (opts.self_test) " (each run twice, trace hashes equal)" else "", digest.final(),
-    });
-    return 0;
-}
+};

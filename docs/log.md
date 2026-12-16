@@ -239,3 +239,54 @@ Open questions (for the owner), adding to the list:
     connections notice a dead peer without traffic?
 15. Lookup never fails and takes no time. Add lookup faults (NXDOMAIN, slow resolver)
     to swarm?
+
+## 2026-12-16: M4, runner, report, replay, --trace
+
+What:
+
+- Readable events. Each trace event prints as one line with host names and decoded
+  details, e.g. `1653 t=18.237s c1 task=2 net write conn=4 bytes=7`. The failure
+  report and the trace file share the format. The report also shows the seed's swarm
+  fault mix and the total event count.
+- `Config.trace_out`: every event is streamed to a writer as it is recorded. It only
+  observes: a test checks, over 200 seeds with swarm faults, that the text is identical
+  run to run and that the trace hash equals that of an untraced run.
+- Runner (`zig build sim`):
+  - `--seed X` and `NORN_SEED=X` run one seed. `--random` draws a fresh first seed from
+    the real `Io` and prints it.
+  - `--keep-going` lists every failing seed; `--verbose` prints a line per seed.
+  - `--trace PATH` writes the full trace. With many seeds, the first failing seed is
+    run again with the trace on, and its hash must match the first run.
+  - CI's `find-bugs` uses `--trace`, so every planted bug it finds is also replayed.
+  - Exit status: 0 pass, 1 a seed failed, 2 bad arguments. A closed stdout (piping
+    into `head`) is no longer an error trace.
+- `norn.run` takes `RunOptions.environ` (e.g. `std.testing.environ`). With `NORN_SEED`
+  set, only that seed runs, so `NORN_SEED=0x... zig build test` replays a failure.
+  A malformed value is `error.InvalidNornSeed`.
+- `just replay SEED WORKLOAD [FLAGS]` writes `trace-SEED.log`.
+- Tests: 56 in all; the 4 new ones are in `src/runner_tests.zig`. All digests are
+  unchanged from M3.
+
+What was hard:
+
+- Keeping the trace sink outside the simulation. It runs inside `Trace.record`, on
+  whatever fiber stack is current, and may allocate. That is fine as long as it never
+  feeds anything back: no PRNG draws, no scheduling. The hash-equality test is there
+  to keep it that way.
+- Decoding packed event arguments. A net event packs op, connection and byte count
+  into 8, 32 and 24 bits, so a single read or write over 16MiB shows a clipped count.
+  It is display only; the hash covers the packed value.
+- The trace shows std's own tasks. `HostName.connect` does its lookup in a task it
+  starts, so the lookup event is not on the caller's task. This is correct, but
+  surprising at first read.
+- 0.17 has no global environment, so `norn.run` reads `NORN_SEED` only from an
+  `Environ` it is handed. The test builds a POSIX environment block by hand and skips
+  on other systems.
+
+Open questions (for the owner), adding to the list:
+
+16. A traced 20-second echo run is about 6,400 lines. Long runs may want filters
+    (`--trace-host`, a time window), or a binary format with a viewer. Worth doing
+    before M5?
+17. Should local runs default to `--random` (new seeds every time, printed), with CI
+    keeping fixed seeds? Today both start from the same default seed.

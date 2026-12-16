@@ -39,16 +39,21 @@ pub const RunOptions = struct {
     max_virtual_time: World.Duration = .fromSeconds(3600),
     stack_size: usize = 256 * 1024,
     trace: TraceMode = .ring,
+    /// Where to read `NORN_SEED` from, e.g. `std.testing.environ`. When it is set, only
+    /// that seed runs: `NORN_SEED=0x... zig build test` replays a failure. 0.17 has no
+    /// global environment, so norn only sees one it is given.
+    environ: ?std.process.Environ = null,
 };
 
-pub const RunError = error{ ScenarioFailed, OutOfMemory, TooManyHosts, DuplicateHost };
+pub const RunError = error{ ScenarioFailed, OutOfMemory, TooManyHosts, DuplicateHost, InvalidNornSeed };
 
 /// Runs `scenario` once per seed. On the first failure it prints the seed, step, virtual
 /// time, what every task was doing, and how to replay it, then returns
 /// `error.ScenarioFailed`.
 pub fn run(opts: RunOptions, comptime scenario: fn (*World) anyerror!void) RunError!void {
-    for (0..opts.seeds.count) |i| {
-        const s = opts.seeds.get(@intCast(i));
+    const seeds = try seedsOf(opts);
+    for (0..seeds.count) |i| {
+        const s = seeds.get(@intCast(i));
         const w = try World.init(opts.gpa, .{
             .seed = s,
             .hosts = opts.hosts,
@@ -66,10 +71,23 @@ pub fn run(opts: RunOptions, comptime scenario: fn (*World) anyerror!void) RunEr
             const out = &stderr.file_writer.interface;
             out.print("norn: seed 0x{x:0>16} FAIL: error.{s}\n", .{ s, @errorName(err) }) catch {};
             w.writeReport(out) catch {};
-            out.print("replay: .seeds = .{{ .first = 0x{x:0>16}, .count = 1 }}\n", .{s}) catch {};
+            out.print("replay: NORN_SEED=0x{x:0>16} (needs RunOptions.environ), or .seeds = .{{ .first = 0x{x:0>16} }}\n", .{ s, s }) catch {};
             return error.ScenarioFailed;
         };
     }
+}
+
+fn seedsOf(opts: RunOptions) RunError!Seeds {
+    const env = opts.environ orelse return opts.seeds;
+    const text = env.getAlloc(opts.gpa, "NORN_SEED") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return opts.seeds,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidWtf8 => return error.InvalidNornSeed,
+    };
+    defer opts.gpa.free(text);
+    const s = std.fmt.parseInt(u64, text, 0) catch return error.InvalidNornSeed;
+    if (s == 0) return error.InvalidNornSeed;
+    return .{ .first = s, .count = 1 };
 }
 
 test {
@@ -82,4 +100,5 @@ test {
     _ = @import("disk_tests.zig");
     _ = @import("Net.zig");
     _ = @import("net_tests.zig");
+    _ = @import("runner_tests.zig");
 }

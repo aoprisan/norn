@@ -43,20 +43,20 @@ determinism-all n=seeds: check-zig
 sim n=seeds workload="bank": check-zig
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload {{workload}}
 
-# norn must find each workload's planted bug (--buggy)
+# norn must find each workload's planted bug (--buggy), and the traced re-run of the
+# failing seed must fail the same way (same trace hash)
 find-bugs n=seeds: check-zig
-    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload bank --buggy --expect-failure
-    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload log --buggy --expect-failure
-    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload echo --buggy --expect-failure
+    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload bank --buggy --expect-failure --trace zig-out/find-bugs-bank.log
+    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload log --buggy --expect-failure --trace zig-out/find-bugs-log.log
+    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload echo --buggy --expect-failure --trace zig-out/find-bugs-echo.log
 
 # swarm mode: random fault mix per seed
 swarm n=seeds workload="log": check-zig
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload {{workload}} --faults swarm --self-test
 
-# replay one seed with full trace
-replay seed: check-zig
-    zig build sim -- --seed {{seed}} --trace trace-{{seed}}.log
-    @echo "trace written to trace-{{seed}}.log"
+# replay one seed with its full trace, e.g. `just replay 0x3c6ef372fe94f82a echo --buggy`
+replay seed workload="bank" *flags: check-zig
+    zig build sim -- --workload {{workload}} --seed {{seed}} {{flags}} --trace trace-{{seed}}.log
 
 # launch demo (replicated KV store)
 demo n=seeds: check-zig

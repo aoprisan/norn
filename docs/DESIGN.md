@@ -140,6 +140,22 @@ As built in M3 (`src/Net.zig`; the `std.Io` ops are in `src/World.zig`):
 - Stored in a ring buffer; full trace written to file only with `--trace`.
 - Trace hash (e.g. `std.hash.Wyhash`) over all events, printed at the end of each run.
 
+As built in M4:
+
+- Events print as one line each, with names decoded: `1653 t=18.237s c1 task=2 net write
+  conn=4 bytes=7`. The report and the `--trace` file use the same format.
+- `Config.trace_out` streams every event to a writer while the world runs. It only
+  observes: a traced run has the same trace hash as an untraced one (tested).
+- The report adds the seed's swarm fault mix and the total event count.
+- Runner (`zig build sim`): `--seeds N`, `--random` (random first seed, printed),
+  `--seed X` or `NORN_SEED=X`, `--faults swarm`, `--self-test`, `--expect-failure`,
+  `--keep-going` (list every failing seed), `--verbose`, `--trace PATH`. With many seeds,
+  `--trace` re-runs the first failing seed with the trace on and checks that it fails
+  with the same trace hash: every traced failure is also a replay check. Exit status 0
+  pass, 1 a seed failed, 2 bad arguments.
+- `norn.run` takes `RunOptions.environ` (e.g. `std.testing.environ`); when it has
+  `NORN_SEED`, only that seed runs.
+
 ## 3. Public API sketch
 
 ```zig
@@ -154,6 +170,7 @@ pub const Config = struct {
     max_virtual_time: Duration = .fromSeconds(3600),
     stack_size: usize = 256 * 1024,
     trace: TraceMode = .ring,
+    trace_out: ?*std.Io.Writer = null, // M4: every event as a text line, as it happens
 };
 
 pub const World = struct {
@@ -184,10 +201,12 @@ pub const RunOptions = struct {
     seeds: Seeds = .{},             // .{ .first = default_seed, .count = 1 }
     hosts: []const []const u8,
     // plus faults, max_steps, max_virtual_time, stack_size, trace, as in Config
+    environ: ?std.process.Environ = null, // M4: NORN_SEED=X runs only seed X
 };
 
 /// Run a scenario for many seeds. On failure: print seed, step, time, replay command.
-pub fn run(opts: RunOptions, comptime scenario: fn (*World) anyerror!void) !void;
+pub fn run(opts: RunOptions, comptime scenario: fn (*World) anyerror!void) RunError!void;
+// RunError: { ScenarioFailed, OutOfMemory, TooManyHosts, DuplicateHost, InvalidNornSeed }
 ```
 
 Notes on the sketch, checked against Zig 0.17.1 (M0):
@@ -222,6 +241,9 @@ Notes on the sketch, checked against Zig 0.17.1 (M0):
   environment explicitly (or the seed source), rather than norn reading it globally.
   A random seed needs real entropy: take it from the runner's real `Io`
   (`io.randomSecure`), outside the simulation.
+  Built in M4 this way: `RunOptions.environ`; the runner's `--random` draws from its
+  real `Io` and prints the seed. `seed = 0` in `Config` still means `default_seed`, so
+  a run never starts from an unprinted seed.
 - `spawn`/`restart` take `comptime f` + `args`, like `Io.async`. To run an unchanged
   program, the common case is `f = app.main` with a per-host `std.process.Init` built by
   norn (args, env, gpa, arena, `io`). How to pass per-host args/env is still open; see
@@ -251,7 +273,7 @@ Keep the smallest config that still fails. Print it next to the seed.
 | M1 | Fibers + scheduler + clock; `async`, `await`, `sleep`, mutex, queue | Self-test: 1000 seeds, same seed gives same trace hash | done (2026-12-16): `zig build sim -- --self-test --seeds 1000` passes, same digest in Debug, ReleaseSafe, ReleaseFast |
 | M2 | Disk model + crash/restart                                      | Demo: a naive "write then rename" log loses data under crash, norn finds it | done (2026-12-16): `zig build sim -- --workload log --buggy` fails on the first seed with `AckedRecordLost`; the correct version passes 1000 seeds, with and without swarm faults |
 | M3 | Net model (TCP-like streams) + partitions                       | Demo: echo server + client, faults injected, replay works | done (2026-12-16): `zig build sim -- --workload echo` runs clients through a partition and a server crash on every seed (1000 pass, also with swarm faults); `--buggy` fails on the first seed and the printed `--seed` command replays it |
-| M4 | Runner: many seeds, swarm, report, replay command, `--trace`    | `zig build sim -- --seeds N` and `--seed X` | |
+| M4 | Runner: many seeds, swarm, report, replay command, `--trace`    | `zig build sim -- --seeds N` and `--seed X` | done (2026-12-16): both work for every workload, plus `NORN_SEED`, `--random`, `--keep-going`, `--trace PATH` (full decoded trace, re-run of the first failure checked against its hash); `norn.run` honours `NORN_SEED` |
 | M5 | Launch demo: small replicated KV store with a real bug found by norn | Blog post draft + recorded run | |
 | M6 | Shrinking, macOS, UDP, per-host clock skew                      | After launch | |
 

@@ -16,14 +16,26 @@ When a run fails, norn prints the seed. The same seed replays the same failure,
 step for step, on any machine.
 
 ```
-$ zig build sim -- --seeds 10000
-seed 0x9e3779b97f4a7c15 ... ok
-seed 0x3c6ef372fe94f82b ... FAIL: assertion "replica logs agree" (step 48211, t=12.402s virtual)
-replay: zig build sim -- --seed 0x3c6ef372fe94f82b --trace
+$ zig build sim -- --workload echo --seeds 1000 --buggy
+seed 0x9e3779b97f4a7c15 FAIL: error.ClientsStuck: 71/200 records delivered, 83 reconnects; c1 cut off at 894ms for 9962ms, srv down at 1386ms for 627ms
+seed 0x9e3779b97f4a7c15, step 2512, t=2m10.856s virtual
+  task 2 (root) on c1: blocked, waiting: net
+  ...
+last 256 of 9054 events:
+      ...
+      2512 t=2m9.16s c1 task=2 block on net
+      2512 t=2m10.856s - clock
+replay: zig build sim -- --workload echo --seed 0x9e3779b97f4a7c15 --buggy --trace trace-0x9e3779b97f4a7c15.log
 ```
 
-> Status: M1 (scheduler, virtual time), M2 (disk, crash and restart) and M3 (TCP-like
-> network, partitions) are done; the runner (M4) is next. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
+The runner takes `--seeds N` (or `--random` for a fresh first seed), `--seed X` (or
+`NORN_SEED=X`), `--faults swarm`, `--self-test`, `--keep-going`, `--verbose` and
+`--trace PATH`; `norn-sim --help` lists them. In tests, `norn.run` reads `NORN_SEED`
+from the environment you pass it, so `NORN_SEED=0x... zig build test` replays a seed.
+
+> Status: M1 (scheduler, virtual time), M2 (disk, crash and restart), M3 (TCP-like
+> network, partitions) and M4 (runner: seeds, report, replay, `--trace`) are done; the
+> launch demo (M5) is next. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
 
 ## Why
 

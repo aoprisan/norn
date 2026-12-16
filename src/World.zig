@@ -39,6 +39,9 @@ pub const Config = struct {
     max_virtual_time: Duration = .fromSeconds(3600),
     stack_size: usize = 256 * 1024,
     trace: Trace.Mode = .ring,
+    /// Receives every trace event as a text line while the world runs (the full trace;
+    /// `--trace` in the runner). Write errors stop the output, never the run.
+    trace_out: ?*Io.Writer = null,
 };
 
 pub const default_seed: u64 = 0x9e3779b97f4a7c15;
@@ -68,6 +71,8 @@ sched_prng: Prng,
 /// not shift the schedule by itself.
 fault_prng: Prng,
 disk_faults: DiskFaults,
+/// The fault mix this seed drew, kept for the report after `heal` clears it.
+drawn: struct { disk: DiskFaults, net: Net.Faults },
 net: Net,
 /// Reused buffer for `Net.fire` results.
 net_fired: std.ArrayList(Net.Fired) = .empty,
@@ -227,6 +232,7 @@ pub fn init(gpa: Allocator, config: Config) InitError!*World {
         .sched_prng = .init(setup.next()),
         .fault_prng = undefined,
         .disk_faults = .{},
+        .drawn = .{ .disk = .{}, .net = .{} },
         .net = undefined,
         .trace = .init(config.trace, 0),
         .clock_base = .{
@@ -255,6 +261,8 @@ pub fn init(gpa: Allocator, config: Config) InitError!*World {
     const net_seed = setup.next();
     const net_faults: Net.Faults = if (config.faults == .swarm) .draw(&setup) else .{};
     w.net = try .init(gpa, config.hosts.len, net_seed, net_faults);
+    w.drawn = .{ .disk = w.disk_faults, .net = net_faults };
+    if (config.trace_out != null) w.trace.sink = .{ .context = w, .emit = emitEvent };
     return w;
 }
 
@@ -414,6 +422,7 @@ pub fn writeReport(w: *World, out: *Io.Writer) Io.Writer.Error!void {
     if (w.failure) |f| try out.print("task {d} on host {s} failed: error.{s}\n", .{
         f.task, w.hosts[f.host].name, f.err,
     });
+    if (w.config.faults == .swarm) try w.writeFaultMix(out);
     for (w.hosts) |*h| if (!h.up) try out.print("  host {s} is down (crashed)\n", .{h.name});
     for (w.net.cuts.items) |c| try out.print("  partition: {s} <-/-> {s}\n", .{ w.hosts[c.a].name, w.hosts[c.b].name });
     for (w.live.items) |t| {
@@ -425,11 +434,92 @@ pub fn writeReport(w: *World, out: *Io.Writer) Io.Writer.Error!void {
     var buf: [Trace.ring_len]Trace.Event = undefined;
     const events = w.trace.tail(&buf);
     if (events.len > 0) {
-        try out.print("last {d} events:\n", .{events.len});
-        for (events) |e| try out.print("  {d:>8} t={f} host={d} task={d} {t} {d}\n", .{
-            e.step, ns(e.time), e.host, e.task, e.kind, e.arg,
-        });
+        try out.print("last {d} of {d} events:\n", .{ events.len, w.trace.count });
+        for (events) |e| {
+            try out.writeAll("  ");
+            try w.writeEvent(e, out);
+        }
     }
+}
+
+/// The swarm fault mix this seed drew; rates are per 10_000 operations.
+fn writeFaultMix(w: *World, out: *Io.Writer) Io.Writer.Error!void {
+    try out.writeAll("  swarm faults:");
+    var any = false;
+    inline for (@typeInfo(DiskFaults.Kind).@"enum".field_names) |name| {
+        const rate = @field(w.drawn.disk, name);
+        if (rate != 0) {
+            try out.print(" disk.{s}={d}", .{ name, rate });
+            any = true;
+        }
+    }
+    if (w.drawn.disk.slow > 1) {
+        try out.print(" disk.slow=x{d}", .{w.drawn.disk.slow});
+        any = true;
+    }
+    inline for (@typeInfo(Net.Faults.Kind).@"enum".field_names) |name| {
+        const rate = @field(w.drawn.net, name);
+        if (rate != 0) {
+            try out.print(" net.{s}={d}", .{ name, rate });
+            any = true;
+        }
+    }
+    if (w.drawn.net.weather) {
+        try out.writeAll(" net.weather");
+        any = true;
+    }
+    if (!any) try out.writeAll(" none");
+    try out.writeByte('\n');
+}
+
+fn emitEvent(context: *anyopaque, e: Trace.Event) void {
+    const w: *World = @ptrCast(@alignCast(context));
+    const out = w.config.trace_out.?;
+    w.writeEvent(e, out) catch {
+        w.trace.sink = null;
+    };
+}
+
+/// One trace event as a line: step, virtual time, host, task, kind, decoded detail.
+fn writeEvent(w: *const World, e: Trace.Event, out: *Io.Writer) Io.Writer.Error!void {
+    const host = switch (e.kind) {
+        .clock, .partition, .heal => "-",
+        else => if (e.host < w.hosts.len) w.hosts[e.host].name else "?",
+    };
+    try out.print("{d:>8} t={f} {s}", .{ e.step, ns(e.time), host });
+    if (e.task != 0) try out.print(" task={d}", .{e.task});
+    try out.print(" {t}", .{e.kind});
+    const Op = struct {
+        fn name(comptime E: type, x: u64) []const u8 {
+            const v = std.enums.fromInt(E, x) orelse return "?";
+            return @tagName(v);
+        }
+    };
+    switch (e.kind) {
+        .spawn => try out.print(" {s}", .{Op.name(Task.Kind, e.arg)}),
+        .block => try out.print(" on {s}", .{Op.name(Task.Wait, e.arg)}),
+        .wake => try out.print(" {s}", .{Op.name(Task.WakeReason, e.arg)}),
+        .output => try out.print(" hash=0x{x:0>16}", .{e.arg}),
+        .fault => try out.print(" {s}", .{Op.name(DiskFaults.Kind, e.arg)}),
+        .partition => try out.print(" cuts={d}", .{e.arg}),
+        .disk => try out.print(" {s} ino={d}", .{ Op.name(DiskOp, e.arg >> 56), e.arg & ((1 << 56) - 1) }),
+        .net => {
+            const op = std.enums.fromInt(NetOp, e.arg >> 56) orelse return out.writeAll(" ?\n");
+            const id: u32 = @truncate(e.arg >> 24);
+            const n: u24 = @truncate(e.arg);
+            try out.print(" {t}", .{op});
+            switch (op) {
+                .deliver, .read, .write => try out.print(" conn={d} bytes={d}", .{ id, n }),
+                .connect, .accept, .close => try out.print(" conn={d}", .{id}),
+                .shutdown => try out.print(" conn={d} how={s}", .{ id, Op.name(Io.net.ShutdownHow, n) }),
+                .listen => try out.print(" port={d}", .{id}),
+                .refused => try out.print(" port={d}", .{n}),
+                .lookup => {},
+            }
+        },
+        .run, .finish, .timer, .cancel, .clock, .crash, .restart, .heal => {},
+    }
+    try out.writeByte('\n');
 }
 
 // ---------------------------------------------------------------------------------------
