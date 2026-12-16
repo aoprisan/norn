@@ -125,7 +125,7 @@ milestone column only says when the panic goes away. Nothing falls back to the r
 | `fileWriteFilePositional` | copy_file_range-like, explicit offset | simulate | M2. Same as above. |
 | `fileReadPositional` | preadv; 0 at EOF | simulate | M2. Fault injection: short read, bit flip, `InputOutput`. |
 | `fileSeekBy` | lseek relative | simulate | M2 |
-| `fileSeekTo` | lseek absolute | simulate | M2 |
+| `fileSeekTo` | lseek absolute | simulate | M2. Since M1 this, `fileSeekBy`, `fileReadPositional` and `fileWritePositional` return `error.Unseekable` on stdio (as a pipe would), because `File.Writer` probes them there; other files call `norn.unsupported` until M2. |
 | `fileSync` | fsync | simulate | M2. Defines what survives `world.crash`. Fault: slow fsync, fsync error. |
 | `fileIsTty` | isatty | simulate | M1. `false` for everything unless the host config says stdout is a terminal. |
 | `fileEnableAnsiEscapeCodes` | Turn on ANSI handling (Windows) | simulate | M1. Returns `error.NotTerminalDevice` unless a tty is simulated. |

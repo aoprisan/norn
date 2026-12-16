@@ -42,6 +42,7 @@ const app = @import("my_app");
 
 test "kv server survives partitions" {
     try norn.run(.{
+        .gpa = std.testing.allocator,
         .seeds = .{ .count = 1000 },
         .faults = .swarm, // random fault mix per seed
         .hosts = &.{ "server", "client-a", "client-b" },

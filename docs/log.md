@@ -53,3 +53,52 @@ Open questions (for the owner):
    documentation only, or an optional seccomp filter in the `sim` runner later?
 5. Report the `std.Io.fiber` clobber bug upstream?
 6. Name check (DESIGN.md open question 4) is still open.
+
+## 2026-12-16: M1, fibers, scheduler, clock
+
+What:
+
+- `src/fiber.zig`: stackful fibers for x86_64 and aarch64 Linux. The context switch is
+  vendored from `std/Io/fiber.zig` with its clobber bug fixed. Stacks are mmap'd with a
+  guard page and reused from a pool.
+- `src/World.zig`: one seeded scheduler for all hosts. A PRNG picks the next runnable
+  task. When nothing can run, virtual time jumps to the next timer. Implemented ops:
+  `async`, `concurrent`, `await`, `cancel`, `Group` ops, cancel protection, `recancel`,
+  futex wait/wake (so `Io.Mutex`, `Condition`, `Event`, `Queue`, `Select` work
+  unchanged), `sleep`, `now` on all five clocks, `random`, stdio writes captured per
+  host. Ops that are not simulated go through `norn.unsupported`.
+  `maybeYield` preempts at spawn, wake, cancel checks and I/O, so interleavings vary
+  by seed.
+- `src/Prng.zig` (own xoshiro256**, so hashes do not change with Zig's std) and
+  `src/Trace.zig` (Wyhash over every scheduling event plus a 256-event ring for reports).
+- `norn.run`, `World.traceHash`, `World.writeReport`. DESIGN.md section 3 is updated.
+- `zig build sim`: a bank workload (3 hosts, queue, mutex, group, timeouts, auditor).
+  `--self-test --seeds 1000` passes in about 2s, with the same digest in all optimize
+  modes. `--buggy` drops the lock mid-transfer; norn finds it on the first seed and
+  `--seed` replays the same step.
+- 27 unit tests; every feature has a 200-seeds-twice determinism test. `just ci` now runs
+  the tests in Debug, ReleaseSafe and ReleaseFast.
+
+What was hard:
+
+- The std fiber switch: in ReleaseFast, a register listed as both a tied operand and a
+  clobber gets reused, and the program segfaults. Removing the clobber fixes it on both
+  architectures. (An attempted "same fix" for riscv was wrong, because x1 there is
+  `ra`. norn does not carry riscv.)
+- Cancelation of `Group.await`. When a cancel woke the awaiter, the last member could
+  finish before the awaiter ran. That woke it a second time, and it then read the freed
+  group. Now a cancel delivered to a group awaiter is handled in place: the members are
+  canceled, and the awaiter stays blocked until the group drains. There is a regression
+  test with members finishing in the same instant as the cancel.
+- Matching the real backends' semantics, not the doc comments: `groupAwait` returns
+  `error.Canceled` after canceling the members (as `Threaded` does). `Group.token` must
+  be null once the members are gone, because the wrapper asserts it.
+- Output: `File.Writer` on stdio probes positional writes and seeks. These must return
+  `error.Unseekable`, not panic.
+
+Open questions (for the owner), adding to the M0 list:
+
+7. Panics in code under test end the process without the seed. To print the seed, the
+   test binary's root would need `pub const panic = norn.panic` (an opt-in hook). Add it?
+8. `RunOptions.gpa` is required, because there is no global allocator. Fine?
+9. `Faults.swarm` is accepted but has nothing to inject until M2/M3.

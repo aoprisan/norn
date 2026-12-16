@@ -136,6 +136,15 @@ pub const World = struct {
 
     pub fn now(w: *World) Timestamp;    // virtual time; there is no `Instant` in 0.17
     pub fn seed(w: *World) u64;
+    pub fn traceHash(w: *World) u64;    // equal hashes = equal runs
+    pub fn writeReport(w: *World, out: *std.Io.Writer) !void; // seed, step, time, tasks, last events
+};
+
+pub const RunOptions = struct {
+    gpa: std.mem.Allocator,         // required: no global allocator
+    seeds: Seeds = .{},             // .{ .first = default_seed, .count = 1 }
+    hosts: []const []const u8,
+    // plus faults, max_steps, max_virtual_time, stack_size, trace, as in Config
 };
 
 /// Run a scenario for many seeds. On failure: print seed, step, time, replay command.
@@ -143,6 +152,18 @@ pub fn run(opts: RunOptions, comptime scenario: fn (*World) anyerror!void) !void
 ```
 
 Notes on the sketch, checked against Zig 0.17.1 (M0):
+
+- M1 implemented `init`, `deinit`, `io`, `spawn`, `runFor`, `runUntil`, `now`, `seed`,
+  plus `traceHash` and `writeReport` (added: tests and the runner need them).
+  `partition`, `crash`, `restart`, `heal` come with M2/M3.
+- `runFor(d)` succeeds if every task finishes or blocks forever before `d`: an idle
+  system is fine. `runUntil(cond, timeout)` returns `error.Deadlock` if nothing can run
+  and `cond` is false, `error.Timeout` if `timeout` passes first. `cond` is a function
+  taking nothing or `*World`.
+- Each error set is precise: `InitError`, `SpawnError`, `RunError` (`TaskFailed`,
+  `Deadlock`, `Timeout`, `StepLimitExceeded`, `TimeLimitExceeded`).
+- `TraceMode` is `.hash` (hash only) or `.ring` (hash plus the last 256 events for the
+  report).
 
 - Time types are `std.Io.Duration` and `std.Io.Timestamp` (both `i96` nanoseconds).
   `std.Io.Clock` has five clocks (`real`, `awake`, `boot`, `cpu_process`, `cpu_thread`);
@@ -181,7 +202,7 @@ Keep the smallest config that still fails. Print it next to the seed.
 | M  | Content                                                         | Done when | Status |
 |----|-----------------------------------------------------------------|-----------|--------|
 | M0 | Read 0.17 `std.Io`; list every vtable op; decide fiber option    | `docs/io-ops.md` lists each op as: simulate / unsupported / later | done (2026-12-16): `docs/io-ops.md`, `docs/fibers.md`, `docs/main-entry.md` |
-| M1 | Fibers + scheduler + clock; `async`, `await`, `sleep`, mutex, queue | Self-test: 1000 seeds, same seed gives same trace hash | |
+| M1 | Fibers + scheduler + clock; `async`, `await`, `sleep`, mutex, queue | Self-test: 1000 seeds, same seed gives same trace hash | done (2026-12-16): `zig build sim -- --self-test --seeds 1000` passes, same digest in Debug, ReleaseSafe, ReleaseFast |
 | M2 | Disk model + crash/restart                                      | Demo: a naive "write then rename" log loses data under crash, norn finds it | |
 | M3 | Net model (TCP-like streams) + partitions                       | Demo: echo server + client, faults injected, replay works | |
 | M4 | Runner: many seeds, swarm, report, replay command, `--trace`    | `zig build sim -- --seeds N` and `--seed X` | |

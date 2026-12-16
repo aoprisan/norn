@@ -23,6 +23,12 @@ build: check-zig
 test: check-zig
     zig build test --summary all
 
+# unit tests in every optimize mode: the fiber switch once broke only in ReleaseFast
+test-all: check-zig
+    zig build test -Doptimize=Debug --summary all
+    zig build test -Doptimize=ReleaseSafe --summary all
+    zig build test -Doptimize=ReleaseFast --summary all
+
 # determinism self-test: each seed twice, trace hashes must match
 determinism n=seeds: check-zig
     zig build sim -- --self-test --seeds {{n}}
@@ -54,7 +60,7 @@ docs: check-zig
     zig build docs
 
 # everything CI runs
-ci: fmt-check test (determinism "200") (sim "200")
+ci: fmt-check test-all (determinism "200") (sim "200")
 
 clean:
     rm -rf .zig-cache zig-out trace-*.log
