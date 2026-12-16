@@ -70,7 +70,11 @@ const code: ?u8 = w.exitCode("srv");
   every live block; `arena` is an `ArenaAllocator` over it. When the process ends
   (return, crash, or `World.deinit`) everything still allocated is freed, so a program
   that leaks, as programs that exit often do, does not leak into the next seed or fail
-  `std.testing.allocator`. There is no leak report yet.
+  `std.testing.allocator`. What is left in `init.gpa` (not the arena) when `main`
+  returns is reported as a leak, in counts and bytes, never addresses: by default the run
+  fails with task error `MemoryLeak`; `.on_leak = .warn` prints a line on the real
+  stderr, `.ignore` only records it. Every leak is a `leak` event in the trace, and the
+  report names the host. A crash checks nothing: the process was killed.
 - **Ownership.** Tasks inherit the process of the task that creates them (`io.async`,
   `io.concurrent`, groups, `Select`). Files, directories and sockets belong to the
   process of the task that opened them. Tasks started with `World.spawn`, and handles
@@ -105,7 +109,8 @@ carries). These parts of std are reached globally instead, so norn cannot see th
 |---|---|---|---|
 | `std.process.exit`, `fatal`, `abort`, `cleanExit` | `process.zig:648, 698, 808, 865` | Real `exit_group`: kills the whole test process, all hosts and all seeds | Return from `main` instead (with a `u8` code). Cannot be intercepted without a linker trick. `cleanExit` only exits in non-debug builds. |
 | `std.Thread.spawn` (and `getCpuCount`, `getCurrentId`, `Thread.Pool`) | not `Io` | Real threads run outside the scheduler: breaks determinism, and their `Io` calls race with the scheduler's state | Use `io.async`, `io.concurrent` or `Io.Group`. |
-| `std.debug.print`, `std.log` default, panics, stack traces | `std.Options.debug_io` (`std.zig:228`) | Real stderr, not attributed to a host. Under `zig build test`, the test runner counts every `std.log.err` and fails the run if any was logged | Fine for debugging; write program output through `io` (`File.stdout()`), which norn captures per host. |
+| `std.log` | `std_options.logFn` of the root file | With std's default: real stderr, not attributed to a host; under `zig build test`, std's runner fails any test that logged at `.err` | Install `norn.logFn` (norn's test runner does): lines from simulated code go to their host's stderr, the trace and the report. |
+| `std.debug.print`, panics, stack traces | `std.Options.debug_io` (`std.zig:228`) | Real stderr, not attributed to a host. A panic ends the process | Fine for debugging. After a panic, norn prints the seed, step, task and host (SIGABRT handler, any root). |
 | `std_options` of the app | root file declarations | Ignored: the root file is the test runner or the sim binary | Set options in the root of the test or sim binary if needed. They apply to every host. |
 | C code (libc calls, SQLite, any linked C library) | the library's own syscalls | Invisible to norn: real files, real sockets, real time, real threads | See "C code" below. |
 | `Dir.cwd()` | `AT.FDCWD` unless root sets `std_options_cwd` (`Io/Dir.zig:88`) | Fine | norn treats `AT.FDCWD` as this host's cwd. |

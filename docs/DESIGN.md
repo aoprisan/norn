@@ -198,6 +198,8 @@ pub const World = struct {
     pub fn crash(w: *World, host: []const u8) CrashError!void;   // { UnknownHost, HostDown }
     pub fn restart(w: *World, host: []const u8, comptime f: anytype, args: anytype) RestartError!void; // { OutOfMemory, UnknownHost, HostUp }
     pub fn heal(w: *World) void;    // stop all faults (for liveness checks)
+    pub fn unpartition(w: *World, a: []const []const u8, b: []const []const u8) PartitionError!void;
+    // 0.2: removes only the cuts between a and b; other cuts and every fault stay
 
     // An unchanged `main` as a process on a host (0.1.0). `main` may take nothing,
     // `std.process.Init.Minimal` or `std.process.Init`, and return void, !void,
@@ -218,9 +220,17 @@ pub const MainOptions = struct {
     args: []const []const u8 = &.{},  // argv; empty means { host name }
     env: []const EnvVar = &.{},       // the whole environment: nothing is inherited
     on_error: OnError = .fail,        // .fail: the run fails (TaskFailed); .exit: "error: Name" on stderr, exit 1
+    on_leak: OnLeak = .fail,          // 0.2: init.gpa memory still allocated when main returns
     pub const EnvVar = struct { name: []const u8, value: []const u8 };
     pub const OnError = enum { fail, exit };
+    pub const OnLeak = enum { fail, warn, ignore }; // fail: TaskFailed (MemoryLeak); warn: a line on real stderr
 };
+
+/// 0.2: a `std.Options.logFn`. Inside a simulated task, the line goes to that host's
+/// stderr and into the trace (a `log` event); elsewhere, to `std.log.defaultLog`.
+pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void;
+// 0.2: src/test_runner.zig, a test runner for `zig build test` that installs logFn:
+//   .test_runner = .{ .path = norn_dep.path("src/test_runner.zig"), .mode = .simple }
 
 pub const RunOptions = struct {
     gpa: std.mem.Allocator,         // required: no global allocator
@@ -241,7 +251,8 @@ Notes on the sketch, checked against Zig 0.17.1 (M0):
   plus `traceHash` and `writeReport` (added: tests and the runner need them).
   M2 added `crash` and `restart`, M3 `partition` and `heal`.
 - `partition(a, b)` cuts every host in `a` from every host in `b`, both ways; cuts add
-  up. One-way partitions are not built yet. `heal` removes every cut and turns every
+  up. `unpartition(a, b)` (0.2) removes those cuts again and nothing else: other cuts,
+  swarm weather and faults stay. One-way partitions are not built yet. `heal` removes every cut and turns every
   random fault off, disk and network, for the rest of the run.
 - `crash` and `restart` are called from the scenario. While a host is down, `spawn` on
   it returns `error.HostDown`, but `io(host)` still works from the scenario, to inspect
@@ -253,6 +264,12 @@ Notes on the sketch, checked against Zig 0.17.1 (M0):
 - Each error set is precise: `InitError`, `SpawnError` (`OutOfMemory`, `UnknownHost`,
   `HostDown`), `RunError` (`TaskFailed`, `Deadlock`, `Timeout`, `StepLimitExceeded`,
   `TimeLimitExceeded`), `CrashError`, `RestartError`, `PartitionError`.
+- Logs and panics need the root file, which a library does not own. `norn.logFn` is a
+  `std.Options.logFn`; norn's runner (`zig build sim`) and its test runner
+  (`src/test_runner.zig`, for consumers' `zig build test`) install it. Panics need no
+  root: std's `defaultPanic` ends in `abort`, which raises SIGABRT, and a handler norn
+  installs the first time a world runs prints the seed after std's trace. It only reads
+  world state and writes to fd 2, so it changes nothing the simulation sees.
 - `TraceMode` is `.hash` (hash only) or `.ring` (hash plus the last 256 events for the
   report).
 
@@ -277,7 +294,9 @@ Notes on the sketch, checked against Zig 0.17.1 (M0):
   `io.concurrent`, groups), opens (files, sockets) and allocates through `init.gpa` or
   `init.arena` belongs to it. When `main` returns, its other tasks stop, its handles
   close, its memory is freed and an `exit` event with the code goes into the trace.
-  One `main` per host at a time. `crash` ends the process without an exit code;
+  One `main` per host at a time. Memory still allocated from `init.gpa` when `main`
+  returns is a leak: by default the run fails (`on_leak`), like `std.testing.allocator`;
+  the arena, argv and environment are not counted. `crash` ends the process without an exit code;
   `restartMain` starts it again on the surviving disk. See `docs/main-entry.md` for
   what escapes `init`.
 - Programs that start their own tasks do it with `io.async` / `io.concurrent` /
@@ -314,6 +333,7 @@ Not done: lower fault rates, shorter runs.
 | M5 | Launch demo: small replicated KV store with a real bug found by norn | Blog post draft + recorded run | done (2026-12-16): `examples/kv` (Raft, runs for real too); `zig build demo -- --buggy` finds the stale-read bug (leader serves reads locally, as etcd and Consul did in 2014) on the 4th seed; correct version passes 1000 seeds with and without swarm faults; `docs/blog-draft.md`, `docs/demo-run.md` |
 | M6 | Shrinking, macOS, UDP, per-host clock skew                      | After launch | done (2026-12-16): `--clock-skew`; datagram sockets (`bind`, `send`, `receive`); the runner shrinks a failure to the fault kinds it needs (`--fault-kinds`, `--no-shrink`); builds for aarch64-macos and x86_64-macos (untested at runtime there); three aarch64 fiber bugs found and fixed under qemu, where all tests pass in every mode and digests match x86_64. All M1–M5 digests unchanged |
 | 0.1 | Usable from bifrost: package, unchanged `main`, an HTTP server on `std.http` | A separate project depends on norn; `spawnMain` public; workload `http` passes, finds its planted bug, replays | done (2026-12-16): consumer project with `.path` and `zig fetch --save`; `spawnMain`/`restartMain`/`exitCode`; `zig build sim -- --workload http` (1000 seeds pass, also under swarm faults and clock skew); `--buggy` (apply before recording the idempotency key) fails on the 2nd seed with `DoubleApply`. No new `Io` op was needed. All earlier digests unchanged |
+| 0.2 | Diagnostics for bifrost: partial heal, leaks, logs, panics | Each has a test; a consumer gets them through the dependency | done (2026-12-16): `World.unpartition`; `MainOptions.on_leak` (default: fail); `norn.logFn` + `src/test_runner.zig`, logs in the trace and in the report's per-host stderr tail; the seed printed after a panic (`zig build panic-check`). `http` uses `unpartition` and logs; bank/log/echo/kv digests unchanged |
 
 ## 5. Open questions
 

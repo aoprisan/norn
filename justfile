@@ -99,7 +99,11 @@ docs: check-zig
     zig build docs
 
 # everything CI runs
-ci: fmt-check test-all (determinism-all "200") (sim "200" "bank") (sim "200" "log") (sim "200" "echo") (sim "200" "kv") (sim "200" "http") (find-bugs "200") cross (swarm "200" "log") (swarm "200" "echo") (swarm "200" "kv") (swarm "200" "http")
+# a panic in a simulated task must be followed by the seed
+panic-check: check-zig
+    zig build panic-check
+
+ci: fmt-check test-all panic-check (determinism-all "200") (sim "200" "bank") (sim "200" "log") (sim "200" "echo") (sim "200" "kv") (sim "200" "http") (find-bugs "200") cross (swarm "200" "log") (swarm "200" "echo") (swarm "200" "kv") (swarm "200" "http")
 
 clean:
     rm -rf .zig-cache zig-out trace-*.log

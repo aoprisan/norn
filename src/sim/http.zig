@@ -56,6 +56,9 @@ const Violation = struct { err: anyerror, client: u32, seq: u32 };
 
 var state: State = .{};
 
+const srv_log = std.log.scoped(.orders);
+const cl_log = std.log.scoped(.client);
+
 fn violate(err: anyerror, c: u32, seq: u32) void {
     if (state.violation == null) state.violation = .{ .err = err, .client = c, .seq = seq };
 }
@@ -154,7 +157,10 @@ fn handle(app: *App, req: *http.Server.Request) !void {
         defer app.mutex.unlock(io);
         if (app.keys.get(key)) |e| switch (e) {
             .done => |reply| return respondReply(req, reply),
-            .pending => return req.respond("in progress\n", .{ .status = .conflict }),
+            .pending => {
+                srv_log.warn("{s}: still in progress, 409", .{key});
+                return req.respond("in progress\n", .{ .status = .conflict });
+            },
         };
         if (!buggy) try app.keys.put(app.gpa, try app.gpa.dupe(u8, key), .pending);
     }
@@ -199,6 +205,7 @@ fn worker(app: *App) void {
         state.applied[o.client][o.seq] += 1;
         if (state.applied[o.client][o.seq] > 1) violate(error.DoubleApply, o.client, o.seq);
         job.reply = .{ .client = o.client, .seq = o.seq, .balance = app.balance };
+        srv_log.info("{s}: applied {d}, balance {d}", .{ job.key, o.amount, app.balance });
         if (!buggy) app.keys.getPtr(job.key).?.* = .{ .done = job.reply };
         job.done.set(io);
     }
@@ -231,8 +238,14 @@ pub fn clientMain(init: std.process.Init) !void {
                     break;
                 },
                 .conflict => state.conflicts += 1,
-                .timeout => state.timeouts += 1,
-                .failed => state.errors += 1,
+                .timeout => {
+                    state.timeouts += 1;
+                    cl_log.warn("{s}: no answer in {d}ms, retrying", .{ key, attempt_timeout_ms });
+                },
+                .failed => |err| {
+                    state.errors += 1;
+                    cl_log.err("{s}: error.{t}, retrying", .{ key, err });
+                },
             }
             try io.sleep(.fromMilliseconds(backoff), .awake);
             backoff = @min(backoff * 2, 2000);
@@ -240,17 +253,17 @@ pub fn clientMain(init: std.process.Init) !void {
     }
 }
 
-const Outcome = union(enum) { ok: Reply, conflict, timeout, failed };
+const Outcome = union(enum) { ok: Reply, conflict, timeout, failed: anyerror };
 
 /// One request, abandoned (canceled) if it takes longer than `attempt_timeout_ms`.
 fn attempt(io: Io, hc: *http.Client, key: []const u8, body: []const u8) Io.Cancelable!Outcome {
     const U = union(enum) { reply: anyerror!Outcome, timeout: Io.Cancelable!void };
     var buf: [2]U = undefined;
     var sel: Io.Select(U) = .init(io, &buf);
-    sel.concurrent(.reply, post, .{ hc, key, body }) catch return .failed;
-    sel.concurrent(.timeout, Io.sleep, .{ io, .fromMilliseconds(attempt_timeout_ms), .awake }) catch {
+    sel.concurrent(.reply, post, .{ hc, key, body }) catch |err| return .{ .failed = err };
+    sel.concurrent(.timeout, Io.sleep, .{ io, .fromMilliseconds(attempt_timeout_ms), .awake }) catch |err| {
         sel.cancelDiscard();
-        return .failed;
+        return .{ .failed = err };
     };
     const first = sel.await() catch |err| {
         sel.cancelDiscard();
@@ -260,7 +273,7 @@ fn attempt(io: Io, hc: *http.Client, key: []const u8, body: []const u8) Io.Cance
     return switch (first) {
         .reply => |r| r catch |err| switch (err) {
             error.Canceled => error.Canceled,
-            else => .failed,
+            else => .{ .failed = err },
         },
         .timeout => .timeout,
     };
@@ -321,22 +334,27 @@ pub fn scenario(w: *norn.World) !void {
     const ids = [_][]const u8{ "0", "1", "2" };
     for (ids, 0..) |id, i| try w.spawnMain(hosts[1 + i], clientMain, .{ .args = &.{ "orders-client", id } });
 
-    // Cuts add up; `heal` removes them all and also ends swarm faults, so it comes once,
-    // when the longest cut is over.
-    var order_idx: [2]usize = .{ 0, 1 };
-    if (state.cuts[1].at_ms < state.cuts[0].at_ms) order_idx = .{ 1, 0 };
-    var t: u64 = 0;
-    var heal_at: u64 = 0;
-    for (order_idx) |i| {
-        const c = state.cuts[i];
-        try w.runFor(.fromMilliseconds(@intCast(c.at_ms - t)));
-        t = c.at_ms;
-        if (state.violation) |v| return v.err;
-        try w.partition(&.{hosts[1 + c.client]}, &.{"srv"});
-        heal_at = @max(heal_at, c.at_ms + c.ms);
+    // Each cut ends with `unpartition`, which leaves the other cut and any swarm faults
+    // in place; `heal` comes once, at the end, to check liveness.
+    const Ev = struct { at: u64, client: u32, cut: bool };
+    var plan: [4]Ev = undefined;
+    for (state.cuts, 0..) |c, i| {
+        plan[2 * i] = .{ .at = c.at_ms, .client = c.client, .cut = true };
+        plan[2 * i + 1] = .{ .at = c.at_ms + c.ms, .client = c.client, .cut = false };
     }
-    try w.runFor(.fromMilliseconds(@intCast(heal_at - t)));
-    if (state.violation) |v| return v.err;
+    std.mem.sort(Ev, &plan, {}, struct {
+        fn lt(_: void, x: Ev, y: Ev) bool {
+            return x.at < y.at or (x.at == y.at and x.cut and !y.cut);
+        }
+    }.lt);
+    var t: u64 = 0;
+    for (plan) |ev| {
+        try w.runFor(.fromMilliseconds(@intCast(ev.at - t)));
+        t = ev.at;
+        if (state.violation) |v| return v.err;
+        const c: []const []const u8 = &.{hosts[1 + ev.client]};
+        if (ev.cut) try w.partition(c, &.{"srv"}) else try w.unpartition(c, &.{"srv"});
+    }
     w.heal();
     w.runUntil(settled, .fromSeconds(120)) catch |err| switch (err) {
         error.Timeout, error.Deadlock => return error.ClientsStuck,

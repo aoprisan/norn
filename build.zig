@@ -14,6 +14,35 @@ pub fn build(b: *std.Build) void {
     const norn_tests = b.addTest(.{ .root_module = norn });
     test_step.dependOn(&b.addRunArtifact(norn_tests).step);
 
+    // Tests run through norn's own test runner, the way a consumer runs theirs.
+    const runner_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/runner_check/log_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "norn", .module = norn }},
+        }),
+        .test_runner = .{ .path = b.path("src/test_runner.zig"), .mode = .simple },
+    });
+    test_step.dependOn(&b.addRunArtifact(runner_tests).step);
+
+    // A panic in a simulated task must be followed by the seed (see World.PanicNote).
+    const panic_exe = b.addExecutable(.{
+        .name = "norn-panic-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/runner_check/panic_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "norn", .module = norn }},
+        }),
+    });
+    const panic_run = b.addRunArtifact(panic_exe);
+    panic_run.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
+    panic_run.addCheck(.{ .expect_stderr_match = "panic: handler bug" });
+    panic_run.addCheck(.{ .expect_stderr_match = "norn: the panic above happened in seed 0x0000000000001234, step " });
+    panic_run.addCheck(.{ .expect_stderr_match = ", task 1 on host cl\nnorn: replay it with NORN_SEED=0x0000000000001234" });
+    b.step("panic-check", "Check that a panic in a simulated task prints the seed").dependOn(&panic_run.step);
+
     // The program the launch demo tests. It imports only std.
     const kv = b.createModule(.{
         .root_source_file = b.path("examples/kv/kv.zig"),

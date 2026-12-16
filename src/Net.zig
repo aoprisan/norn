@@ -273,6 +273,18 @@ pub fn cut(n: *Net, a: u16, b: u16) void {
     n.cuts.append(n.gpa, .{ .a = a, .b = b, .weather = false }) catch oom();
 }
 
+/// Removes the scenario's cuts between `a` and `b` (either order). Swarm weather cuts
+/// stay: they end on their own schedule.
+pub fn uncut(n: *Net, a: u16, b: u16) void {
+    var i: usize = 0;
+    while (i < n.cuts.items.len) {
+        const c = n.cuts.items[i];
+        if (!c.weather and ((c.a == a and c.b == b) or (c.a == b and c.b == a))) {
+            _ = n.cuts.orderedRemove(i);
+        } else i += 1;
+    }
+}
+
 /// Removes every partition and turns off every network fault, for good.
 pub fn heal(n: *Net) void {
     n.cuts.clearRetainingCapacity();
