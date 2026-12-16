@@ -39,6 +39,7 @@ determinism-all n=seeds: check-zig
     zig build sim -- --self-test --seeds {{n}} --workload log
     zig build sim -- --self-test --seeds {{n}} --workload echo
     zig build sim -- --self-test --seeds {{n}} --workload kv
+    zig build sim -- --self-test --seeds {{n}} --workload kv --faults swarm --clock-skew
 
 # run a simulation workload (bank, log, echo, kv) over many seeds
 sim n=seeds workload="bank": check-zig
@@ -52,6 +53,15 @@ find-bugs n=seeds: check-zig
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload echo --buggy --expect-failure --trace zig-out/find-bugs-echo.log
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload kv --bug stale-reads --expect-failure --trace zig-out/find-bugs-kv-stale-reads.log
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload kv --bug no-fsync --expect-failure --trace zig-out/find-bugs-kv-no-fsync.log
+    # under swarm faults: shrinks the failure, then the traced re-run checks the shrunk replay
+    zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload log --buggy --faults swarm --clock-skew --expect-failure --trace zig-out/find-bugs-log-swarm.log
+
+# macOS: compile everything, tests included, for both archs (cannot run them here)
+cross: check-zig
+    zig build -Dtarget=aarch64-macos
+    zig build -Dtarget=x86_64-macos
+    zig test src/root.zig -target aarch64-macos --test-no-exec
+    zig test src/root.zig -target x86_64-macos --test-no-exec
 
 # swarm mode: random fault mix per seed
 swarm n=seeds workload="log": check-zig
@@ -80,7 +90,7 @@ docs: check-zig
     zig build docs
 
 # everything CI runs
-ci: fmt-check test-all (determinism-all "200") (sim "200" "bank") (sim "200" "log") (sim "200" "echo") (sim "200" "kv") (find-bugs "200") (swarm "200" "log") (swarm "200" "echo") (swarm "200" "kv")
+ci: fmt-check test-all (determinism-all "200") (sim "200" "bank") (sim "200" "log") (sim "200" "echo") (sim "200" "kv") (find-bugs "200") cross (swarm "200" "log") (swarm "200" "echo") (swarm "200" "kv")
 
 clean:
     rm -rf .zig-cache zig-out trace-*.log

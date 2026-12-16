@@ -32,13 +32,25 @@ pub fn expectDeterministicFaults(
     effect: SeedEffect,
     faults: World.Faults,
 ) !void {
+    return expectDeterministicWith(scenario, .{ .hosts = hosts, .faults = faults }, n, effect);
+}
+
+/// As `expectDeterministic`, for any world configuration; `config.seed` is replaced.
+pub fn expectDeterministicWith(
+    comptime scenario: fn (*World) anyerror!void,
+    config: World.Config,
+    n: u32,
+    effect: SeedEffect,
+) !void {
     const seeds: root.Seeds = .{};
     var distinct = false;
     var first_hash: ?u64 = null;
     for (0..n) |i| {
         const s = seeds.get(@intCast(i));
-        const a = try runOnce(scenario, hosts, s, faults);
-        const b = try runOnce(scenario, hosts, s, faults);
+        var c = config;
+        c.seed = s;
+        const a = try runOnceWith(scenario, c);
+        const b = try runOnceWith(scenario, c);
         if (a != b) {
             std.debug.print("seed 0x{x}: trace hash {x} vs {x}\n", .{ s, a, b });
             return error.NotDeterministic;
@@ -51,7 +63,12 @@ pub fn expectDeterministicFaults(
 }
 
 pub fn runOnce(comptime scenario: fn (*World) anyerror!void, hosts: []const []const u8, s: u64, faults: World.Faults) !u64 {
-    const w = try World.init(testing.allocator, .{ .seed = s, .hosts = hosts, .faults = faults });
+    return runOnceWith(scenario, .{ .seed = s, .hosts = hosts, .faults = faults });
+}
+
+pub fn runOnceWith(comptime scenario: fn (*World) anyerror!void, config: World.Config) !u64 {
+    const s = config.seed;
+    const w = try World.init(testing.allocator, config);
     defer w.deinit();
     scenario(w) catch |err| {
         var buf: [4096]u8 = undefined;

@@ -14,6 +14,10 @@
 //!   --seed X             run one seed and print a summary. NORN_SEED=X does the same.
 //! Faults and checks:
 //!   --faults none|swarm  swarm: each seed draws its own disk and network fault mix
+//!   --clock-skew         each host's clocks get an offset, a rate error and real-clock steps
+//!   --fault-kinds A,B    keep only these kinds in the swarm mix (or `none`); see FaultKind
+//!   --no-shrink          on a failure with swarm faults or clock skew, do not look for
+//!                        the fewest fault kinds that still fail the seed the same way
 //!   --buggy              the workload's known bug, to see it found and replayed
 //!   --bug NAME           one of the workload's bugs by name, where it has several (kv)
 //!   --self-test          run every seed twice; trace hashes must match
@@ -45,6 +49,9 @@ const Options = struct {
     random: bool = false,
     self_test: bool = false,
     faults: norn.Faults = .none,
+    clock_skew: bool = false,
+    fault_kinds: norn.FaultKinds = .full,
+    shrink: bool = true,
     buggy: bool = false,
     bug: ?[]const u8 = null,
     expect_failure: bool = false,
@@ -55,7 +62,7 @@ const Options = struct {
 
 const usage_text =
     \\usage: norn-sim [--workload bank|log|echo|kv] [--seeds N] [--random] [--seed X]
-    \\                [--faults none|swarm] [--buggy] [--bug NAME] [--self-test] [--expect-failure]
+    \\                [--faults none|swarm] [--clock-skew] [--fault-kinds A,B] [--no-shrink] [--buggy] [--bug NAME] [--self-test] [--expect-failure]
     \\                [--trace PATH] [--keep-going] [--verbose]
     \\NORN_SEED=X in the environment is the same as --seed X.
     \\
@@ -71,6 +78,9 @@ const Flag = enum {
     @"--expect-failure",
     @"--workload",
     @"--faults",
+    @"--clock-skew",
+    @"--fault-kinds",
+    @"--no-shrink",
     @"--trace",
     @"--keep-going",
     @"--verbose",
@@ -95,7 +105,9 @@ fn parseArgs(args: []const []const u8, env_seed: ?[]const u8, default: Workload,
             .@"--expect-failure" => o.expect_failure = true,
             .@"--keep-going" => o.keep_going = true,
             .@"--verbose" => o.verbose = true,
-            .@"--seeds", .@"--seed", .@"--workload", .@"--faults", .@"--trace", .@"--bug" => {
+            .@"--clock-skew" => o.clock_skew = true,
+            .@"--no-shrink" => o.shrink = false,
+            .@"--seeds", .@"--seed", .@"--workload", .@"--faults", .@"--trace", .@"--bug", .@"--fault-kinds" => {
                 i += 1;
                 if (i >= args.len) return usage(out);
                 const v = args[i];
@@ -109,6 +121,12 @@ fn parseArgs(args: []const []const u8, env_seed: ?[]const u8, default: Workload,
                     .@"--faults" => o.faults = std.meta.stringToEnum(norn.Faults, v) orelse return usage(out),
                     .@"--trace" => o.trace_path = v,
                     .@"--bug" => o.bug = v,
+                    .@"--fault-kinds" => o.fault_kinds = parseKinds(v) orelse {
+                        try out.print("--fault-kinds: not a list of fault kinds: {s}; they are:", .{v});
+                        inline for (@typeInfo(norn.FaultKind).@"enum".field_names) |n| try out.print(" {s}", .{n});
+                        try out.writeByte('\n');
+                        return error.Usage;
+                    },
                     else => unreachable,
                 }
             },
@@ -119,6 +137,25 @@ fn parseArgs(args: []const []const u8, env_seed: ?[]const u8, default: Workload,
         return error.Usage;
     }
     return o;
+}
+
+fn parseKinds(text: []const u8) ?norn.FaultKinds {
+    var set: norn.FaultKinds = .empty;
+    if (std.mem.eql(u8, text, "none")) return set;
+    var it = std.mem.splitScalar(u8, text, ',');
+    while (it.next()) |name| set.insert(std.meta.stringToEnum(norn.FaultKind, name) orelse return null);
+    return set;
+}
+
+fn writeKinds(out: *Io.Writer, set: norn.FaultKinds) !void {
+    if (set.count() == 0) return out.writeAll("none");
+    var first = true;
+    var it = set.iterator();
+    while (it.next()) |k| {
+        if (!first) try out.writeByte(',');
+        try out.writeAll(@tagName(k));
+        first = false;
+    }
 }
 
 fn parseSeed(text: []const u8) ?u64 {
@@ -176,7 +213,20 @@ fn WorkloadOf(comptime wl: Workload) type {
     };
 }
 
-const Outcome = struct { hash: u64, err: ?anyerror };
+const Outcome = struct {
+    hash: u64,
+    err: ?anyerror,
+    /// For `error.TaskFailed`, the error the task returned (a static string).
+    task_err: ?[]const u8 = null,
+    active: norn.FaultKinds,
+
+    /// Fails the way `o` did: the same error, and for a failed task the same task error.
+    fn sameFailure(a: Outcome, o: Outcome) bool {
+        if (a.err == null or o.err == null or a.err.? != o.err.?) return false;
+        if (a.task_err == null or o.task_err == null) return a.task_err == null and o.task_err == null;
+        return std.mem.eql(u8, a.task_err.?, o.task_err.?);
+    }
+};
 
 const Runner = struct {
     gpa: std.mem.Allocator,
@@ -193,6 +243,8 @@ const Runner = struct {
             .seed = seed,
             .hosts = W.hosts,
             .faults = r.opts.faults,
+            .clock_skew = r.opts.clock_skew,
+            .fault_kinds = r.opts.fault_kinds,
             .trace_out = trace_out,
         });
         defer w.deinit();
@@ -203,12 +255,22 @@ const Runner = struct {
             try r.out.writeByte('\n');
             if (report == .full) try w.writeReport(r.out);
         };
-        return .{ .hash = w.traceHash(), .err = err };
+        return .{
+            .hash = w.traceHash(),
+            .err = err,
+            .task_err = if (w.failure) |f| f.err else null,
+            .active = w.activeFaults(),
+        };
     }
 
     fn replayCommand(r: Runner, comptime wl: Workload, seed: u64) !void {
         try r.out.print("replay: zig build sim -- --workload {t} --seed 0x{x:0>16}", .{ wl, seed });
         if (r.opts.faults == .swarm) try r.out.writeAll(" --faults swarm");
+        if (r.opts.clock_skew) try r.out.writeAll(" --clock-skew");
+        if (r.opts.faults == .swarm and r.opts.fault_kinds.count() != norn.FaultKinds.len) {
+            try r.out.writeAll(" --fault-kinds ");
+            try writeKinds(r.out, r.opts.fault_kinds);
+        }
         if (r.opts.buggy) try r.out.writeAll(" --buggy");
         if (r.opts.bug) |b| try r.out.print(" --bug {s}", .{b});
         try r.out.print(" --trace trace-0x{x:0>16}.log\n", .{seed});
@@ -224,9 +286,14 @@ const Runner = struct {
         var buf: [64 * 1024]u8 = undefined;
         var tw = file.writer(r.io, &buf);
         const t = &tw.interface;
-        try t.print("# norn trace: workload {t}, seed 0x{x:0>16}, faults {t}{s}\n", .{
-            wl, seed, r.opts.faults, if (r.opts.buggy) ", buggy" else "",
-        });
+        const skew = if (r.opts.clock_skew) ", clock skew" else "";
+        const buggy = if (r.opts.buggy) ", buggy" else "";
+        try t.print("# norn trace: workload {t}, seed 0x{x:0>16}, faults {t}{s}{s}\n", .{ wl, seed, r.opts.faults, skew, buggy });
+        if (r.opts.faults == .swarm and r.opts.fault_kinds.count() != norn.FaultKinds.len) {
+            try t.writeAll("# fault kinds kept: ");
+            try writeKinds(t, r.opts.fault_kinds);
+            try t.writeByte('\n');
+        }
         try t.writeAll("# step, virtual time, host, task, event\n");
         const o = try r.runOne(wl, seed, t, .none);
         if (o.err) |err| {
@@ -241,7 +308,69 @@ const Runner = struct {
         return o;
     }
 
-    fn runSeeds(r: Runner, comptime wl: Workload) !u8 {
+    /// Greedy shrinking: turns off one fault kind at a time, and the clock skew, keeping
+    /// each change under which the seed still fails with the same error. Repeats until
+    /// nothing more can go. Leaves the result in `r.opts`; returns the hash of the last
+    /// failing run, or null if nothing could go.
+    fn shrink(r: *Runner, comptime wl: Workload, seed: u64, failed: Outcome) !?u64 {
+        var keep = failed.active;
+        var skew = r.opts.clock_skew;
+        var runs: u32 = 0;
+        var hash: ?u64 = null;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            var snapshot = keep;
+            var it = snapshot.iterator();
+            while (it.next()) |k| {
+                var trial = r.*;
+                trial.opts.fault_kinds = keep;
+                trial.opts.fault_kinds.remove(k);
+                trial.opts.clock_skew = skew;
+                const o = try trial.runOne(wl, seed, null, .none);
+                runs += 1;
+                if (o.sameFailure(failed)) {
+                    keep.remove(k);
+                    hash = o.hash;
+                    changed = true;
+                }
+            }
+            if (skew) {
+                var trial = r.*;
+                trial.opts.fault_kinds = keep;
+                trial.opts.clock_skew = false;
+                const o = try trial.runOne(wl, seed, null, .none);
+                runs += 1;
+                if (o.sameFailure(failed)) {
+                    skew = false;
+                    hash = o.hash;
+                    changed = true;
+                }
+            }
+        }
+        const out = r.out;
+        try out.print("shrunk in {d} runs: error.{t}", .{ runs, failed.err.? });
+        if (failed.task_err) |e| try out.print(" (task: error.{s})", .{e});
+        try out.writeAll(" needs ");
+        if (r.opts.faults == .swarm) {
+            try out.writeAll("fault kinds ");
+            try writeKinds(out, keep);
+            if (keep.count() < failed.active.count()) try out.print(" (of {d} drawn)", .{failed.active.count()});
+        }
+        if (r.opts.clock_skew) {
+            if (r.opts.faults == .swarm) try out.writeAll(", ");
+            try out.writeAll(if (skew) "clock skew" else "no clock skew");
+        }
+        try out.writeByte('\n');
+        if (hash != null) {
+            r.opts.fault_kinds = keep;
+            r.opts.clock_skew = skew;
+        }
+        return hash;
+    }
+
+    fn runSeeds(r_in: Runner, comptime wl: Workload) !u8 {
+        var r = r_in;
         const W = WorkloadOf(wl);
         W.buggy = r.opts.buggy;
         if (r.opts.bug) |name| {
@@ -302,10 +431,14 @@ const Runner = struct {
             if (failed < listed.len) listed[failed] = seed;
             failed += 1;
             if (failed == 1) {
+                var expect_hash = o.hash;
+                if (opts.shrink and (opts.faults == .swarm or opts.clock_skew)) {
+                    if (try r.shrink(wl, seed, o)) |h| expect_hash = h;
+                }
                 if (opts.trace_path) |p| {
                     // Doubles as a replay check: the traced run must fail the same way.
                     const again = try r.writeTrace(wl, seed, p);
-                    if (again.hash != o.hash) return r.notDeterministic(seed, o.hash, again.hash);
+                    if (again.hash != expect_hash) return r.notDeterministic(seed, expect_hash, again.hash);
                 }
                 try r.replayCommand(wl, seed);
                 if (opts.expect_failure) {

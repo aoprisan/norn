@@ -361,3 +361,65 @@ Open questions (for the owner), adding to the list:
     `world.unpartition(a, b)` (or make `heal` take what to heal) to section 3?
 20. The blog draft needs owner decisions: links (Jepsen posts, repository), the name
     under which it is published, and whether to show the ReadIndex fix as well.
+
+## 2026-12-16: M6, clock skew, UDP, shrinking, macOS
+
+What:
+
+- Per-host clock skew, opt-in with `Config.clock_skew` (`--clock-skew` in the runner).
+  - Each host gets a monotonic offset, a real-clock offset up to ±1s, and a rate error
+    up to ±200ppm. Its real clock is also stepped by up to ±100ms every 10 to 60s,
+    sometimes backwards.
+  - Sleeps, futex waits, batch and connect timeouts are measured on the host's own
+    clock and converted back to virtual time exactly, so a sleep is never short.
+  - The step schedule is a pure function of virtual time, applied lazily when a clock is
+    read. The report prints each host's offset, rate and steps.
+- UDP: `netBindIp`, `operate(.net_send)`, `operate(.net_receive)` (also many messages
+  per call, `peek`, truncation).
+  - One latency per datagram, so bursts arrive out of order even without faults.
+  - A datagram is dropped when it arrives on a cut link, at a down host, at an unbound
+    port, or at a full queue (208 KiB).
+  - Swarm adds two kinds: loss and duplication. A crash frees the host's ports.
+- Shrinking.
+  - `FaultKind`, `FaultKinds` and `Config.fault_kinds` mask the swarm mix after the
+    draw. `World.activeFaults` lists what a seed drew.
+  - On its first failure, the runner turns off one kind at a time, and the skew, while
+    the seed fails the same way. It prints the result and puts `--fault-kinds` in the
+    replay command. `--no-shrink` skips it.
+- macOS.
+  - `zig build -Dtarget=aarch64-macos` and `x86_64-macos` now compile, test binaries
+    included (`just cross`, part of `just ci`). They are untested at runtime; nobody has
+    run them on a Mac yet.
+  - The aarch64 fiber switch has still never run: this machine is x86_64. A run of the
+    test suite as aarch64-linux under qemu was started but is very slow.
+- All M1–M5 digests are unchanged: every new draw comes after the old ones, and skew
+  is off by default.
+
+What was hard:
+
+- Keeping old hashes stable while adding draws.
+  - Skew is drawn from the setup stream after everything else.
+  - The two datagram fault rates are drawn at the end of `Net.Faults.draw`, which is
+    also the last use of that stream before skew.
+  - A datagram's latency comes from the network stream, but only when a datagram is
+    sent, so stream-only workloads are untouched.
+- Shrinking by error name alone was wrong.
+  - The log workload fails with `TaskFailed` both when a swarm `NoSpaceLeft` stops the
+    store and when its planted bug loses a record.
+  - "Same failure" now also compares the failing task's error.
+  - Even so, a shrunk replay is a different run of the same seed: with fewer kinds
+    there are fewer random draws, so the schedule moves. Only the failure stays.
+- `Stat.nlink` is `u16` on macOS: the first, and so far only, compile error there.
+- None of the planted bugs needs a fault: every shrink so far ends at "fault kinds none".
+  Nothing in the repository yet fails only under a fault, which would show shrinking
+  keep a kind; the mask itself is tested with UDP duplicates kept and loss removed.
+
+Open questions (for the owner), adding to the list:
+
+21. A real-clock deadline ignores steps during the wait; Linux `CLOCK_REALTIME`
+    absolute sleeps do not. Model it (re-arm the timer at each step), or document?
+22. Should swarm turn clock skew on by itself for some seeds? Today it is a separate
+    flag, so that old swarm digests did not move.
+23. Shrinking stops at fault kinds. Lower rates and a shorter run (stop at the failure
+    time) are the next steps; worth it before there is a workload that needs them?
+24. Run the test suite on a real Mac (both archs) before claiming macOS support.

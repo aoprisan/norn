@@ -29,13 +29,17 @@ replay: zig build sim -- --workload echo --seed 0x9e3779b97f4a7c15 --buggy --tra
 ```
 
 The runner takes `--seeds N` (or `--random` for a fresh first seed), `--seed X` (or
-`NORN_SEED=X`), `--faults swarm`, `--self-test`, `--keep-going`, `--verbose` and
-`--trace PATH`; `norn-sim --help` lists them. In tests, `norn.run` reads `NORN_SEED`
+`NORN_SEED=X`), `--faults swarm`, `--clock-skew`, `--fault-kinds A,B`, `--no-shrink`,
+`--self-test`, `--keep-going`, `--verbose` and `--trace PATH`; `norn-sim --help` lists
+them. When a seed fails under swarm faults or clock skew, the runner shrinks it: it
+turns fault kinds off one at a time while the seed still fails the same way, and prints
+the fault kinds the failure needs in the replay command. In tests, `norn.run` reads `NORN_SEED`
 from the environment you pass it, so `NORN_SEED=0x... zig build test` replays a seed.
 
-> Status: M1-M5 are done: scheduler and virtual time, disk with crash and restart,
-> TCP-like network with partitions, the runner, and the launch demo below. Next (M6):
-> shrinking, macOS, UDP, clock skew. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
+> Status: M1-M6 are done: scheduler and virtual time, disk with crash and restart,
+> TCP-like network with partitions, UDP, per-host clock skew, the runner with
+> shrinking, and the launch demo below. Tested on Linux x86_64; aarch64 Linux and macOS build but
+> are untested at runtime. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
 
 ## Why
 

@@ -74,7 +74,11 @@ simulated, not real. (Config flag can force that error, to test fallback paths.)
 ### Clock
 
 - `u64` virtual nanoseconds, starts at a seeded offset (catches code that assumes t=0).
-- Optional clock skew per host and occasional small jumps (config).
+- Optional clock skew per host (M6, `Config.clock_skew`): each host's clocks get an
+  offset and a rate error up to ±200ppm, and its real clock is stepped by up to ±100ms
+  every 10 to 60s, as NTP does. Monotonic clocks never go back; a sleep measured on the
+  host's own clock is never short. A real-clock deadline is converted when the wait
+  starts, so a step during the wait does not move it (Linux would).
 - Monotonic and wall-clock views both derived from it.
 
 ### Net
@@ -171,7 +175,12 @@ pub const Config = struct {
     stack_size: usize = 256 * 1024,
     trace: TraceMode = .ring,
     trace_out: ?*std.Io.Writer = null, // M4: every event as a text line, as it happens
+    clock_skew: bool = false,          // M6: per-host clock offset, drift and steps
+    fault_kinds: FaultKinds = .full,   // M6: swarm kinds kept after the draw (shrinking)
 };
+
+pub const FaultKind = enum { disk_write_error, ..., net_drop, net_duplicate }; // M6
+pub const FaultKinds = std.EnumSet(FaultKind);
 
 pub const World = struct {
     pub fn init(gpa: std.mem.Allocator, config: Config) !*World;
@@ -194,6 +203,7 @@ pub const World = struct {
     pub fn seed(w: *World) u64;
     pub fn traceHash(w: *World) u64;    // equal hashes = equal runs
     pub fn writeReport(w: *World, out: *std.Io.Writer) !void; // seed, step, time, tasks, last events
+    pub fn activeFaults(w: *const World) FaultKinds; // M6: kinds in this seed's swarm mix
 };
 
 pub const RunOptions = struct {
@@ -260,10 +270,15 @@ With `.faults = .swarm`, each seed also draws its own fault mix: some seeds have
 network faults but heavy disk faults, some only partitions, and so on. This finds more
 bugs than one fixed mix (technique from Groce et al., "Swarm Testing", ISSTA 2012).
 
-### Shrinking (later)
+### Shrinking (M6)
 
-On failure, try to reproduce with: fewer fault types, lower fault rates, shorter run.
-Keep the smallest config that still fails. Print it next to the seed.
+On the first failure with swarm faults or clock skew, the runner turns off one fault
+kind at a time (and the skew), keeping each change under which the seed still fails
+the same way: the same error, and for a failed task the same task error. It repeats
+until nothing more can go and prints the result, and the replay command carries it as
+`--fault-kinds A,B`. Masking happens after the draw, so the kinds that stay keep their
+rates; the run is still a different run (fewer random draws), with the same failure.
+Not done: lower fault rates, shorter runs.
 
 ## 4. Milestones
 
@@ -275,7 +290,7 @@ Keep the smallest config that still fails. Print it next to the seed.
 | M3 | Net model (TCP-like streams) + partitions                       | Demo: echo server + client, faults injected, replay works | done (2026-12-16): `zig build sim -- --workload echo` runs clients through a partition and a server crash on every seed (1000 pass, also with swarm faults); `--buggy` fails on the first seed and the printed `--seed` command replays it |
 | M4 | Runner: many seeds, swarm, report, replay command, `--trace`    | `zig build sim -- --seeds N` and `--seed X` | done (2026-12-16): both work for every workload, plus `NORN_SEED`, `--random`, `--keep-going`, `--trace PATH` (full decoded trace, re-run of the first failure checked against its hash); `norn.run` honours `NORN_SEED` |
 | M5 | Launch demo: small replicated KV store with a real bug found by norn | Blog post draft + recorded run | done (2026-12-16): `examples/kv` (Raft, runs for real too); `zig build demo -- --buggy` finds the stale-read bug (leader serves reads locally, as etcd and Consul did in 2014) on the 4th seed; correct version passes 1000 seeds with and without swarm faults; `docs/blog-draft.md`, `docs/demo-run.md` |
-| M6 | Shrinking, macOS, UDP, per-host clock skew                      | After launch | |
+| M6 | Shrinking, macOS, UDP, per-host clock skew                      | After launch | done (2026-12-16): `--clock-skew`; datagram sockets (`bind`, `send`, `receive`); the runner shrinks a failure to the fault kinds it needs (`--fault-kinds`, `--no-shrink`); builds for aarch64-macos and x86_64-macos, untested at runtime there. All M1–M5 digests unchanged |
 
 ## 5. Open questions
 

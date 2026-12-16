@@ -12,9 +12,13 @@
 //! - Closing with unread data resets the connection, as Linux does; otherwise the peer
 //!   reads end-of-stream after the data already sent.
 //!
+//! Datagrams (UDP) take one latency each, drawn on its own, so they can arrive out of
+//! order even without faults. One that finds the link cut or the host down when it
+//! arrives, no socket bound to its port, or a full receive queue, is dropped silently.
+//!
 //! With `.swarm`, each seed also draws: random resets, short writes, segments split in
-//! pieces (short reads), latency spikes, and "weather": a host cut off from the others
-//! for a while, at random times. `heal` stops all of it.
+//! pieces (short reads), latency spikes, "weather" (a host cut off from the others for a
+//! while, at random times), and lost and duplicated datagrams. `heal` stops all of it.
 
 const std = @import("std");
 const Io = std.Io;
@@ -45,6 +49,8 @@ link_base: u64,
 hosts: []HostState,
 conns: std.ArrayList(*Conn) = .empty,
 listeners: std.ArrayList(*Listener) = .empty,
+dgram_sockets: std.ArrayList(*DgramSocket) = .empty,
+next_dgram_id: u32 = 1,
 events: EventQueue = .empty,
 event_seq: u64 = 0,
 cuts: std.ArrayList(Cut) = .empty,
@@ -64,8 +70,11 @@ pub const Faults = struct {
     split: u32 = 0,
     spike: u32 = 0,
     weather: bool = false,
+    /// Datagrams lost, and delivered twice.
+    drop: u32 = 0,
+    duplicate: u32 = 0,
 
-    pub const Kind = enum(u8) { reset, short_write, split, spike };
+    pub const Kind = enum(u8) { reset, short_write, split, spike, drop, duplicate };
 
     pub fn draw(p: *Prng) Faults {
         var f: Faults = .{};
@@ -74,6 +83,9 @@ pub const Faults = struct {
         if (p.chance(1, 2)) f.split = @intCast(1 + p.below(3000));
         if (p.chance(1, 2)) f.spike = @intCast(1 + p.below(500));
         f.weather = p.chance(1, 2);
+        // Drawn last, so the stream faults of a seed are what they were before datagrams.
+        if (p.chance(1, 2)) f.drop = @intCast(1 + p.below(2000));
+        if (p.chance(1, 2)) f.duplicate = @intCast(1 + p.below(500));
         return f;
     }
 };
@@ -135,6 +147,22 @@ pub const Listener = struct {
     closed: bool = false,
 };
 
+/// A bound datagram socket.
+pub const DgramSocket = struct {
+    id: u32,
+    host: u16,
+    address: net.Ip4Address,
+    queue: std.ArrayList(Datagram) = .empty,
+    queued_bytes: usize = 0,
+};
+
+pub const Datagram = struct { from: net.Ip4Address, bytes: []u8 };
+
+/// The largest UDP payload over IPv4.
+pub const max_datagram = 65507;
+/// Bytes a socket queues before it drops arrivals: Linux's default receive buffer.
+pub const dgram_queue_bytes = 208 * 1024;
+
 const Cut = struct {
     a: u16,
     b: u16,
@@ -146,6 +174,7 @@ const Event = struct {
     seq: u64,
     what: union(enum) {
         deliver: struct { conn: *Conn, dir: u1 },
+        datagram: struct { to: net.Ip4Address, host: u16, from: net.Ip4Address, src: u16, bytes: []u8, lost: bool },
         weather,
     },
 
@@ -184,6 +213,9 @@ pub fn deinit(n: *Net) void {
         gpa.destroy(l);
     }
     n.listeners.deinit(gpa);
+    for (n.dgram_sockets.items) |d| n.freeDgram(d);
+    n.dgram_sockets.deinit(gpa);
+    for (n.events.items) |e| if (e.what == .datagram) gpa.free(e.what.datagram.bytes);
     n.events.deinit(gpa);
     n.cuts.deinit(gpa);
     gpa.free(n.hosts);
@@ -262,6 +294,14 @@ pub fn crashHost(n: *Net, h: u16) void {
             l.backlog.deinit(n.gpa);
             n.gpa.destroy(l);
             _ = n.listeners.orderedRemove(i);
+        } else i += 1;
+    }
+    i = 0;
+    while (i < n.dgram_sockets.items.len) {
+        const d = n.dgram_sockets.items[i];
+        if (d.host == h) {
+            n.freeDgram(d);
+            _ = n.dgram_sockets.orderedRemove(i);
         } else i += 1;
     }
 }
@@ -501,6 +541,90 @@ fn dropQueue(n: *Net, d: *Direction) void {
 }
 
 // ---------------------------------------------------------------------------------------
+// Datagrams
+// ---------------------------------------------------------------------------------------
+
+pub fn bind(n: *Net, h: u16, address: net.Ip4Address) ListenError!*DgramSocket {
+    const ip = address.bytes;
+    const ok = ip[0] == 127 or std.mem.eql(u8, &ip, &.{ 0, 0, 0, 0 }) or std.mem.eql(u8, &ip, &hostIp(h));
+    if (!ok) return error.AddressUnavailable;
+    var port = address.port;
+    if (port == 0) port = n.ephemeralPort(h);
+    for (n.dgram_sockets.items) |d| if (d.host == h and d.address.port == port) return error.AddressInUse;
+    const d = n.gpa.create(DgramSocket) catch oom();
+    d.* = .{ .id = n.next_dgram_id, .host = h, .address = .{ .bytes = ip, .port = port } };
+    n.next_dgram_id += 1;
+    n.dgram_sockets.append(n.gpa, d) catch oom();
+    return d;
+}
+
+pub fn closeDgram(n: *Net, d: *DgramSocket) void {
+    for (n.dgram_sockets.items, 0..) |x, i| if (x == d) {
+        _ = n.dgram_sockets.orderedRemove(i);
+        break;
+    };
+    n.freeDgram(d);
+}
+
+fn freeDgram(n: *Net, d: *DgramSocket) void {
+    for (d.queue.items) |g| n.gpa.free(g.bytes);
+    d.queue.deinit(n.gpa);
+    n.gpa.destroy(d);
+}
+
+pub const SendToError = error{ MessageOversize, HostUnreachable };
+
+/// Puts a datagram on the wire. It never blocks; whether it arrives is decided later.
+pub fn sendTo(n: *Net, d: *DgramSocket, now: u64, to: net.Ip4Address, data: []const u8) SendToError!void {
+    if (data.len > max_datagram) return error.MessageOversize;
+    const dst = n.hostOfIp(to.bytes, d.host) orelse return error.HostUnreachable;
+    // Receivers see the host's own address, not the wildcard it may have bound.
+    const from: net.Ip4Address = .{ .bytes = if (dst == d.host) to.bytes else hostIp(d.host), .port = d.address.port };
+    const copies: usize = if (n.fault(.duplicate)) 2 else 1;
+    for (0..copies) |_| {
+        const lost = n.fault(.drop);
+        const bytes = n.gpa.dupe(u8, data) catch oom();
+        n.schedule(now + n.latency(d.host, dst), .{ .datagram = .{
+            .to = to,
+            .host = dst,
+            .from = from,
+            .src = d.host,
+            .bytes = bytes,
+            .lost = lost,
+        } });
+    }
+}
+
+/// Takes the oldest queued datagram, or null if none. With `peek` it stays queued and
+/// the bytes stay owned by the socket; otherwise the caller frees them.
+pub fn receiveFrom(n: *Net, d: *DgramSocket, peek: bool) ?Datagram {
+    if (d.queue.items.len == 0) return null;
+    if (peek) return d.queue.items[0];
+    const g = d.queue.orderedRemove(0);
+    d.queued_bytes -= g.bytes.len;
+    _ = n;
+    return g;
+}
+
+fn arrive(n: *Net, x: @FieldType(@FieldType(Event, "what"), "datagram"), fired: *std.ArrayList(Fired)) void {
+    const sock = for (n.dgram_sockets.items) |d| {
+        if (d.host == x.host and d.address.port == x.to.port) break d;
+    } else null;
+    const ok = !x.lost and n.routable(x.src, x.host) and sock != null and
+        sock.?.queued_bytes + x.bytes.len <= dgram_queue_bytes;
+    if (!ok) {
+        n.gpa.free(x.bytes);
+        fired.append(n.gpa, .{ .kind = .datagram_dropped, .conn = x.to.port, .host = x.host, .bytes = x.bytes.len }) catch oom();
+        return;
+    }
+    const d = sock.?;
+    d.queue.append(n.gpa, .{ .from = x.from, .bytes = x.bytes }) catch oom();
+    d.queued_bytes += x.bytes.len;
+    n.hosts[x.host].dirty = true;
+    fired.append(n.gpa, .{ .kind = .datagram, .conn = d.id, .host = x.host, .bytes = x.bytes.len }) catch oom();
+}
+
+// ---------------------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------------------
 
@@ -514,14 +638,15 @@ fn schedule(n: *Net, time: u64, what: @FieldType(Event, "what")) void {
 pub fn nextTime(n: *const Net, include_weather: bool) ?u64 {
     if (include_weather) return if (n.events.peek()) |e| e.time else null;
     var best: ?u64 = null;
-    for (n.events.items) |e| if (e.what == .deliver) {
+    for (n.events.items) |e| if (e.what != .weather) {
         best = if (best) |b| @min(b, e.time) else e.time;
     };
     return best;
 }
 
 /// Delivery events with a time <= `now` that fired, for the trace.
-pub const Fired = struct { conn: u32, host: u16, bytes: usize };
+/// `conn` is the connection id, the datagram socket id, or for a dropped datagram the port.
+pub const Fired = struct { kind: enum { stream, datagram, datagram_dropped } = .stream, conn: u32, host: u16, bytes: usize };
 
 /// Runs every event due at `now`. Reports deliveries through `fired`.
 pub fn fire(n: *Net, now: u64, fired: *std.ArrayList(Fired)) void {
@@ -530,6 +655,7 @@ pub fn fire(n: *Net, now: u64, fired: *std.ArrayList(Fired)) void {
         _ = n.events.pop();
         switch (ev.what) {
             .deliver => |x| n.deliver(x.conn, x.dir, now, fired),
+            .datagram => |x| n.arrive(x, fired),
             .weather => n.weather(now),
         }
     }

@@ -8,6 +8,8 @@ const std = @import("std");
 pub const World = @import("World.zig");
 pub const Config = World.Config;
 pub const Faults = World.Faults;
+pub const FaultKind = World.FaultKind;
+pub const FaultKinds = World.FaultKinds;
 pub const TraceMode = @import("Trace.zig").Mode;
 
 /// Called by every `std.Io` operation norn does not model. Never falls back to real I/O.
@@ -101,4 +103,6 @@ test {
     _ = @import("Net.zig");
     _ = @import("net_tests.zig");
     _ = @import("runner_tests.zig");
+    _ = @import("clock_tests.zig");
+    _ = @import("udp_tests.zig");
 }

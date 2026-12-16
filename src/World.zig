@@ -30,6 +30,28 @@ pub const Faults = enum {
     swarm,
 };
 
+/// Every fault `.swarm` can draw. A seed draws its mix from all of them; `Config.fault_kinds`
+/// turns some off afterwards, which is how the runner shrinks a failure to the faults it
+/// needs.
+pub const FaultKind = enum {
+    disk_write_error,
+    disk_short_write,
+    disk_read_error,
+    disk_short_read,
+    disk_bit_flip,
+    disk_sync_error,
+    disk_no_space,
+    disk_slow,
+    net_reset,
+    net_short_write,
+    net_split,
+    net_spike,
+    net_weather,
+    net_drop,
+    net_duplicate,
+};
+pub const FaultKinds = std.EnumSet(FaultKind);
+
 pub const Config = struct {
     /// 0 picks `default_seed`. The seed is always printed with a failure.
     seed: u64 = 0,
@@ -42,6 +64,13 @@ pub const Config = struct {
     /// Receives every trace event as a text line while the world runs (the full trace;
     /// `--trace` in the runner). Write errors stop the output, never the run.
     trace_out: ?*Io.Writer = null,
+    /// Each host's clocks get their own offset and rate error (up to 200ppm), and its real
+    /// clock is stepped now and then, as NTP does, sometimes backwards. Monotonic clocks
+    /// stay monotonic. Off by default, so that a seed replays as it did before.
+    clock_skew: bool = false,
+    /// With `.swarm`, the fault kinds allowed to stay in the drawn mix. Applied after the
+    /// draw, so the rates of the kinds that stay are the ones the seed drew.
+    fault_kinds: FaultKinds = .full,
 };
 
 pub const default_seed: u64 = 0x9e3779b97f4a7c15;
@@ -133,6 +162,7 @@ const Host = struct {
     net_word: u32 = 0,
     /// False between `crash` and `restart`.
     up: bool = true,
+    skew: Skew = .{},
 
     pub fn io(h: *Host) Io {
         return .{ .userdata = h, .vtable = &vtable };
@@ -259,9 +289,14 @@ pub fn init(gpa: Allocator, config: Config) InitError!*World {
     w.fault_prng = .init(setup.next());
     if (config.faults == .swarm) w.disk_faults = .draw(&setup);
     const net_seed = setup.next();
-    const net_faults: Net.Faults = if (config.faults == .swarm) .draw(&setup) else .{};
+    var net_faults: Net.Faults = if (config.faults == .swarm) .draw(&setup) else .{};
+    maskFaults(config.fault_kinds, &w.disk_faults, &net_faults);
     w.net = try .init(gpa, config.hosts.len, net_seed, net_faults);
     w.drawn = .{ .disk = w.disk_faults, .net = net_faults };
+    // Last draw from `setup`, so worlds without skew replay exactly as before.
+    if (config.clock_skew) for (w.hosts) |*h| {
+        h.skew = .draw(&setup);
+    };
     if (config.trace_out != null) w.trace.sink = .{ .context = w, .emit = emitEvent };
     return w;
 }
@@ -423,6 +458,15 @@ pub fn writeReport(w: *World, out: *Io.Writer) Io.Writer.Error!void {
         f.task, w.hosts[f.host].name, f.err,
     });
     if (w.config.faults == .swarm) try w.writeFaultMix(out);
+    if (w.config.clock_skew) for (w.hosts) |*h| {
+        h.skew.applySteps(w.vt);
+        try out.print("  clock {s}: real {d}ms off, {d}ppm, steps so far {d}ms\n", .{
+            h.name,
+            @divTrunc(h.skew.real_offset, std.time.ns_per_ms),
+            h.skew.ppm,
+            @divTrunc(h.skew.step_sum, std.time.ns_per_ms),
+        });
+    };
     for (w.hosts) |*h| if (!h.up) try out.print("  host {s} is down (crashed)\n", .{h.name});
     for (w.net.cuts.items) |c| try out.print("  partition: {s} <-/-> {s}\n", .{ w.hosts[c.a].name, w.hosts[c.b].name });
     for (w.live.items) |t| {
@@ -440,6 +484,36 @@ pub fn writeReport(w: *World, out: *Io.Writer) Io.Writer.Error!void {
             try w.writeEvent(e, out);
         }
     }
+}
+
+fn maskFaults(keep: FaultKinds, disk: *DiskFaults, network: *Net.Faults) void {
+    inline for (@typeInfo(FaultKind).@"enum".field_names) |name| {
+        if (!keep.contains(@field(FaultKind, name))) {
+            if (comptime std.mem.startsWith(u8, name, "disk_")) {
+                const f = &@field(disk, name["disk_".len..]);
+                f.* = if (comptime std.mem.eql(u8, name, "disk_slow")) 1 else 0;
+            } else {
+                const f = &@field(network, name["net_".len..]);
+                f.* = if (@TypeOf(f.*) == bool) false else 0;
+            }
+        }
+    }
+}
+
+/// The fault kinds in this world's mix: drawn by the seed and allowed by `fault_kinds`.
+pub fn activeFaults(w: *const World) FaultKinds {
+    var set: FaultKinds = .empty;
+    inline for (@typeInfo(FaultKind).@"enum".field_names) |name| {
+        const on = if (comptime std.mem.startsWith(u8, name, "disk_")) blk: {
+            const v = @field(w.drawn.disk, name["disk_".len..]);
+            break :blk if (comptime std.mem.eql(u8, name, "disk_slow")) v > 1 else v != 0;
+        } else blk: {
+            const v = @field(w.drawn.net, name["net_".len..]);
+            break :blk if (@TypeOf(v) == bool) v else v != 0;
+        };
+        if (on) set.insert(@field(FaultKind, name));
+    }
+    return set;
 }
 
 /// The swarm fault mix this seed drew; rates are per 10_000 operations.
@@ -515,6 +589,11 @@ fn writeEvent(w: *const World, e: Trace.Event, out: *Io.Writer) Io.Writer.Error!
                 .listen => try out.print(" port={d}", .{id}),
                 .refused => try out.print(" port={d}", .{n}),
                 .lookup => {},
+                .bind => try out.print(" sock={d} port={d}", .{ id, n }),
+                .send_to => try out.print(" sock={d} bytes={d}", .{ id, n }),
+                .receive_from, .arrive => try out.print(" sock={d} bytes={d}", .{ id, n }),
+                .drop => try out.print(" port={d} bytes={d}", .{ id, n }),
+                .close_dgram => try out.print(" sock={d}", .{id}),
             }
         },
         .run, .finish, .timer, .cancel, .clock, .crash, .restart, .heal => {},
@@ -683,7 +762,11 @@ fn fireNet(w: *World) void {
         .host = f.host,
         .task = 0,
         .kind = .net,
-        .arg = @as(u64, @backingInt(NetOp.deliver)) << 56 | @as(u64, f.conn) << 24 | @min(f.bytes, 0xffffff),
+        .arg = @as(u64, @backingInt(switch (f.kind) {
+            .stream => NetOp.deliver,
+            .datagram => NetOp.arrive,
+            .datagram_dropped => NetOp.drop,
+        })) << 56 | @as(u64, f.conn) << 24 | @min(f.bytes, 0xffffff),
     });
     w.netNotify();
 }
@@ -894,18 +977,101 @@ fn clockBase(w: *const World, clock: Io.Clock) i96 {
     };
 }
 
+/// A host's clock error. All zero (a perfect clock) unless `Config.clock_skew` is set.
+/// A host clock reads `base + offset + local(vt)`, plus the steps so far for the real clock.
+const Skew = struct {
+    /// Hosts did not boot together, and their real clocks disagree.
+    mono_offset: i64 = 0,
+    real_offset: i64 = 0,
+    /// The host's clocks run at (1e6 + ppm) / 1e6 of true (virtual) time.
+    ppm: i32 = 0,
+    /// The real clock is stepped every `step_every` virtual ns; 0 means never.
+    step_every: u64 = 0,
+    step_seed: u64 = 0,
+    /// Steps applied so far. The step schedule is a pure function of virtual time, so
+    /// applying it lazily, whenever the clock is read, gives the same readings.
+    steps_done: u64 = 0,
+    step_sum: i64 = 0,
+
+    const max_ppm = 200;
+
+    fn draw(p: *Prng) Skew {
+        return .{
+            .mono_offset = @intCast(p.below(1 << 40)),
+            .real_offset = @as(i64, @intCast(p.below(2 * std.time.ns_per_s))) - std.time.ns_per_s,
+            .ppm = @as(i32, @intCast(p.below(2 * max_ppm + 1))) - max_ppm,
+            .step_every = (10 + p.below(51)) * std.time.ns_per_s,
+            .step_seed = p.next(),
+        };
+    }
+
+    /// Nanoseconds elapsed on this host's clocks after `vt` virtual ns.
+    fn local(s: *const Skew, vt: u64) i128 {
+        const v: i128 = vt;
+        return v + @divFloor(v * s.ppm, 1_000_000);
+    }
+
+    /// The first virtual time at which `local` reaches `target`. `local` is monotonic, so
+    /// this is exact: a sleep measured on the host's own clock never comes up short.
+    fn vtAtLocal(s: *const Skew, vt_now: u64, target: i128) u64 {
+        if (target <= s.local(vt_now)) return vt_now;
+        const max: i128 = std.math.maxInt(u64);
+        if (target >= max) return std.math.maxInt(u64);
+        var v: i128 = @divFloor(target * 1_000_000 + 999_999 + s.ppm, 1_000_000 + s.ppm);
+        v = std.math.clamp(v, vt_now, max);
+        while (v < max and s.local(@intCast(v)) < target) v += 1;
+        while (v > vt_now and s.local(@intCast(v - 1)) >= target) v -= 1;
+        return @intCast(v);
+    }
+
+    /// Brings `step_sum` up to `vt`. Step sizes are up to 100ms either way.
+    fn applySteps(s: *Skew, vt: u64) void {
+        if (s.step_every == 0) return;
+        while ((s.steps_done + 1) *| s.step_every <= vt) {
+            s.steps_done += 1;
+            var p: Prng = .init(s.step_seed ^ s.steps_done);
+            s.step_sum += @as(i64, @intCast(p.below(200 * std.time.ns_per_ms + 1))) - 100 * std.time.ns_per_ms;
+        }
+    }
+
+    fn offset(s: *const Skew, clock: Io.Clock) i128 {
+        return switch (clock) {
+            .real => @as(i128, s.real_offset) + s.step_sum,
+            .awake, .boot => s.mono_offset,
+            .cpu_process, .cpu_thread => 0,
+        };
+    }
+};
+
 fn clockNow(w: *const World, clock: Io.Clock) i96 {
     return w.clockBase(clock) + w.vt;
 }
 
-/// Absolute virtual-time deadline for a timeout, or null for `.none`.
-fn deadlineOf(w: *const World, timeout: Io.Timeout) ?u64 {
+/// `clock` as `h` reads it. Equal to `clockNow` without clock skew.
+fn hostNow(h: *Host, clock: Io.Clock) i96 {
+    const w = h.world;
+    // CPU clocks measure the process, not the host's oscillator.
+    if (clock == .cpu_process or clock == .cpu_thread) return w.clockNow(clock);
+    h.skew.applySteps(w.vt);
+    return @intCast(w.clockBase(clock) + h.skew.offset(clock) + h.skew.local(w.vt));
+}
+
+/// Absolute virtual-time deadline for a timeout on `h`'s clocks, or null for `.none`.
+/// A real-clock deadline is converted when the wait starts: a step during the wait does
+/// not move it.
+fn deadlineOf(h: *Host, timeout: Io.Timeout) ?u64 {
+    const w = h.world;
+    const s = &h.skew;
     return switch (timeout) {
         .none => null,
-        .duration => |d| w.vt +| durationNs(d.raw),
+        .duration => |d| s.vtAtLocal(w.vt, s.local(w.vt) + durationNs(d.raw)),
         .deadline => |d| blk: {
-            const rel = d.raw.nanoseconds - w.clockBase(d.clock);
-            break :blk if (rel <= w.vt) w.vt else std.math.lossyCast(u64, rel);
+            if (d.clock == .cpu_process or d.clock == .cpu_thread) {
+                const rel = d.raw.nanoseconds - w.clockBase(d.clock);
+                break :blk if (rel <= w.vt) w.vt else std.math.lossyCast(u64, rel);
+            }
+            s.applySteps(w.vt);
+            break :blk s.vtAtLocal(w.vt, d.raw.nanoseconds - w.clockBase(d.clock) - s.offset(d.clock));
         },
     };
 }
@@ -946,6 +1112,7 @@ const Fd = union(enum) {
     file: Handle,
     listener: *Net.Listener,
     stream: *Net.Endpoint,
+    dgram: *Net.DgramSocket,
 };
 
 const Handle = struct {
@@ -1006,7 +1173,7 @@ fn dirNode(h: *Host, dir: Io.Dir) *Disk.Node {
 }
 
 fn fsNow(h: *Host) i96 {
-    return h.world.clockNow(.real);
+    return hostNow(h, .real);
 }
 
 /// Start of a file system op: a cancelation point, when called from a task.
@@ -1058,7 +1225,7 @@ fn statOf(n: *const Disk.Node) Io.File.Stat {
     return .{
         .inode = n.ino,
         .nlink = switch (n.kind) {
-            .file => n.nlink,
+            .file => std.math.lossyCast(Io.File.NLink, n.nlink),
             .dir => 2,
         },
         .size = switch (n.kind) {
@@ -1212,7 +1379,7 @@ fn fileRead(h: *Host, x: *Handle, offset: u64, data: []const []u8) error{ NotOpe
 // Network: waiting, trace
 // ---------------------------------------------------------------------------------------
 
-const NetOp = enum(u8) { deliver, read, write, listen, connect, accept, close, shutdown, refused, lookup };
+const NetOp = enum(u8) { deliver, read, write, listen, connect, accept, close, shutdown, refused, lookup, bind, send_to, receive_from, arrive, drop, close_dgram };
 
 fn recordNet(h: *Host, op: NetOp, conn: u32, n: usize) void {
     const w = h.world;
@@ -1429,11 +1596,12 @@ const impl = struct {
     }
 
     pub fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.Timeout) Io.Cancelable!void {
-        const w = hostOf(userdata).world;
+        const h = hostOf(userdata);
+        const w = h.world;
         const t = w.requireTask("futexWait");
         if (takeCancel(t)) return error.Canceled;
         if (@atomicLoad(u32, ptr, .acquire) != expected) return;
-        const deadline = w.deadlineOf(timeout);
+        const deadline = deadlineOf(h, timeout);
         if (deadline) |d| if (d <= w.vt) return; // already timed out
         t.futex_addr = @intFromPtr(ptr);
         w.futex_waiters.append(w.gpa, t) catch @panic("norn: out of memory");
@@ -1564,9 +1732,67 @@ const impl = struct {
                 return .{ .net_write = n };
             },
             .device_io_control => root.unsupported("operate(.device_io_control)"),
-            .net_receive => root.unsupported("operate(.net_receive) (datagrams arrive in M6)"),
-            .net_send => root.unsupported("operate(.net_send) (datagrams arrive in M6)"),
+            .net_receive => |op| return .{ .net_receive = netReceive(h, op) orelse return null },
+            .net_send => |op| {
+                const r = netSend(h, op);
+                w.netNotify();
+                w.maybeYield();
+                return .{ .net_send = r };
+            },
         }
+    }
+
+    fn netReceive(h: *Host, op: Io.Operation.NetReceive) ?Io.Operation.NetReceive.Result {
+        const w = h.world;
+        if (op.flags.oob or op.flags.trunc) root.unsupported("operate(.net_receive) with oob or trunc flags");
+        const d = switch (fdOf(h, op.socket_handle).*) {
+            .dgram => |d| d,
+            else => return .{ error.SocketUnconnected, 0 },
+        };
+        if (op.message_buffer.len == 0) return .{ null, 0 };
+        var count: usize = 0;
+        var used: usize = 0;
+        while (count < op.message_buffer.len) {
+            // A datagram is never split across messages; one that does not fit is
+            // truncated only when it is the first, as recvmsg does.
+            const next = if (d.queue.items.len > 0) d.queue.items[0] else break;
+            const room = op.data_buffer.len - used;
+            if (count > 0 and next.bytes.len > room) break;
+            const g = w.net.receiveFrom(d, op.flags.peek).?;
+            defer if (!op.flags.peek) w.gpa.free(g.bytes);
+            const k = @min(g.bytes.len, room);
+            const m = &op.message_buffer[count];
+            @memcpy(op.data_buffer[used..][0..k], g.bytes[0..k]);
+            m.from = .{ .ip4 = g.from };
+            m.data = op.data_buffer[used..][0..k];
+            m.control = m.control[0..0];
+            m.flags = .{ .eor = false, .trunc = k < g.bytes.len, .ctrunc = false, .oob = false, .errqueue = false };
+            used += k;
+            count += 1;
+            recordNet(h, .receive_from, d.id, g.bytes.len);
+            if (op.flags.peek) break;
+        }
+        if (count == 0) return null;
+        w.maybeYield();
+        return .{ null, count };
+    }
+
+    fn netSend(h: *Host, op: Io.Operation.NetSend) Io.Operation.NetSend.Result {
+        const w = h.world;
+        const d = switch (fdOf(h, op.socket_handle).*) {
+            .dgram => |d| d,
+            else => return .{ error.SocketUnconnected, 0 },
+        };
+        for (op.messages, 0..) |*m, i| {
+            if (m.control.len > 0) root.unsupported("operate(.net_send) with control data");
+            const to = switch (m.address.*) {
+                .ip4 => |a| a,
+                .ip6 => return .{ error.AddressFamilyUnsupported, i },
+            };
+            w.net.sendTo(d, w.vt, to, m.data_ptr[0..m.data_len]) catch |err| return .{ err, i };
+            recordNet(h, .send_to, d.id, m.data_len);
+        }
+        return .{ null, op.messages.len };
     }
 
     pub fn batchAwaitAsync(userdata: ?*anyopaque, batch: *Io.Batch) Io.Cancelable!void {
@@ -1578,7 +1804,7 @@ const impl = struct {
 
     pub fn batchAwaitConcurrent(userdata: ?*anyopaque, batch: *Io.Batch, timeout: Io.Timeout) Io.Batch.AwaitConcurrentError!void {
         const h = hostOf(userdata);
-        return awaitBatch(h, batch, h.world.deadlineOf(timeout));
+        return awaitBatch(h, batch, deadlineOf(h, timeout));
     }
 
     /// Operations that would block stay on the `submitted` list until they can complete;
@@ -1657,7 +1883,7 @@ const impl = struct {
     }
 
     pub fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
-        return .fromNanoseconds(hostOf(userdata).world.clockNow(clock));
+        return .fromNanoseconds(hostNow(hostOf(userdata), clock));
     }
 
     pub fn clockResolution(userdata: ?*anyopaque, clock: Io.Clock) Io.Clock.ResolutionError!Io.Duration {
@@ -1667,10 +1893,11 @@ const impl = struct {
     }
 
     pub fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
-        const w = hostOf(userdata).world;
+        const h = hostOf(userdata);
+        const w = h.world;
         const t = w.requireTask("sleep");
         if (takeCancel(t)) return error.Canceled;
-        const deadline = w.deadlineOf(timeout);
+        const deadline = deadlineOf(h, timeout);
         if (deadline) |d| if (d <= w.vt) {
             w.maybeYield();
             return;
@@ -2193,6 +2420,23 @@ const impl = struct {
         return .{ .handle = fd, .address = .{ .ip4 = l.address } };
     }
 
+    pub fn netBindIp(userdata: ?*anyopaque, address: *const Io.net.IpAddress, options: Io.net.IpAddress.BindOptions) Io.net.IpAddress.BindError!Io.net.Socket {
+        const h = hostOf(userdata);
+        const w = h.world;
+        if (w.current) |t| if (takeCancel(t)) return error.Canceled;
+        if (options.mode != .dgram) return error.SocketModeUnsupported;
+        if (options.protocol) |p| if (p != .udp) return error.ProtocolUnsupportedBySystem;
+        if (options.allow_broadcast) return error.OptionUnsupported;
+        const ip4 = switch (address.*) {
+            .ip4 => |a| a,
+            .ip6 => return error.AddressFamilyUnsupported,
+        };
+        const d = try w.net.bind(h.index, ip4);
+        const fd = openFd(h, .{ .dgram = d });
+        recordNet(h, .bind, d.id, d.address.port);
+        return .{ .handle = fd, .address = .{ .ip4 = d.address } };
+    }
+
     pub fn netAccept(userdata: ?*anyopaque, server: Io.net.Socket.Handle, options: Io.net.Server.AcceptOptions) Io.net.Server.AcceptError!Io.net.Socket {
         _ = options;
         const h = hostOf(userdata);
@@ -2228,7 +2472,7 @@ const impl = struct {
         };
         const target = w.net.hostOfIp(ip4.bytes, h.index) orelse return error.HostUnreachable;
         // With no timeout given, give up as a retransmitting sender would.
-        const deadline = w.deadlineOf(options.timeout) orelse w.vt + Net.give_up_ns;
+        const deadline = deadlineOf(h, options.timeout) orelse w.vt + Net.give_up_ns;
         var rto: u64 = std.time.ns_per_s;
         while (true) {
             if (w.net.routable(h.index, target)) {
@@ -2288,6 +2532,10 @@ const impl = struct {
                 .stream => |e| {
                     recordNet(h, .close, e.conn.id, 0);
                     w.net.close(e, w.vt);
+                },
+                .dgram => |d| {
+                    recordNet(h, .close_dgram, d.id, 0);
+                    w.net.closeDgram(d);
                 },
                 .file => std.debug.panic("norn: netClose on file handle {d} (host {s})", .{ sock.handle, h.name }),
             }

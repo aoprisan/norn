@@ -77,7 +77,7 @@ milestone column only says when the panic goes away. Nothing falls back to the r
 
 | name | what it does | norn plan | notes |
 |---|---|---|---|
-| `operate` | Perform one `Operation`: `file_read_streaming`, `file_write_streaming`, `device_io_control`, `net_receive`, `net_send`, `net_read`, `net_write` | simulate | M1 for stdio (fds 0/1/2: stdout/stderr captured per host into the trace/log, stdin empty or scripted). M2 for simulated files and pipes. M3 (done) for `net_read`/`net_write` on stream sockets: backpressure, short reads/writes, resets, timeouts (0.17's `NetWrite.Error` has no `BrokenPipe`; writing after a local shutdown gives `SocketUnconnected`). `net_send`/`net_receive` are datagrams: later (M6, UDP). `device_io_control` (ioctl) and non-empty `control` data: **unsupported**. |
+| `operate` | Perform one `Operation`: `file_read_streaming`, `file_write_streaming`, `device_io_control`, `net_receive`, `net_send`, `net_read`, `net_write` | simulate | M1 for stdio (fds 0/1/2: stdout/stderr captured per host into the trace/log, stdin empty or scripted). M2 for simulated files and pipes. M3 (done) for `net_read`/`net_write` on stream sockets: backpressure, short reads/writes, resets, timeouts (0.17's `NetWrite.Error` has no `BrokenPipe`; writing after a local shutdown gives `SocketUnconnected`). M6 (done) for `net_send`/`net_receive` on datagram sockets: one latency per datagram (so reordering), drops on partitions, down hosts, unbound ports and a full receive queue (208 KiB), swarm loss and duplication; `peek` works, `oob`/`trunc` receive flags are **unsupported**. `device_io_control` (ioctl) and non-empty `control` data: **unsupported**. |
 | `batchAwaitAsync` | Wait until at least one op in a `Batch` completes | simulate | M3 (done). Ops that would block stay on `submitted` until they can complete; `pending` is never used. |
 | `batchAwaitConcurrent` | Same, with timeout, ops must run concurrently | simulate | M3 (done). `operateTimeout` (`Io.zig:562`) is built on it; tested with a socket read timeout. |
 | `batchCancel` | Cancel pending ops of a batch and wait | simulate | M3 (done). Nothing is ever pending, so there is nothing to stop; `batch.userdata` stays null. |
@@ -183,7 +183,7 @@ milestone column only says when the panic goes away. Nothing falls back to the r
 |---|---|---|---|
 | `netListenIp` | socket + bind + listen (TCP) | simulate | M3 (done). Host `i` is `10.0.x.y` (`x.y = i + 1`); also `0.0.0.0` and `127.x`. Port 0 picks an ephemeral port. Port conflicts give `AddressInUse`. IPv6: `AddressFamilyUnsupported`. |
 | `netAccept` | Accept a connection | simulate | M3 (done). Blocking, cancelation point. |
-| `netBindIp` | Bind a datagram socket | later | M6, UDP. |
+| `netBindIp` | Bind a datagram socket | simulate | M6 (done). IPv4 `.dgram` sockets on (host, port); port 0 picks an ephemeral port. `allow_broadcast` gives `OptionUnsupported`. |
 | `netConnectIp` | Connect (TCP) | simulate | M3 (done). One round trip; `ConnectionRefused`, `HostUnreachable` (no such host), SYN retries into a partition or a down host until `error.Timeout` (connect timeout, else 15s). |
 | `netListenUnix` | Listen on a unix socket | later | Could map to an intra-host stream. |
 | `netConnectUnix` | Connect a unix socket | later | |
@@ -199,8 +199,8 @@ milestone column only says when the panic goes away. Nothing falls back to the r
 
 | plan | count |
 |---|---|
-| simulate | 75 |
-| later | 22 |
+| simulate | 76 |
+| later | 21 |
 | unsupported | 9 |
 | **total** | **106** |
 
