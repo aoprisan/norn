@@ -2,6 +2,7 @@ name: ci
 
 on:
   push:
+    branches: [main] # branches are tested through their pull request
   pull_request:
 
 permissions:

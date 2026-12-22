@@ -3,7 +3,7 @@
 All notable changes to norn. Versions follow [semver](https://semver.org); until 1.0,
 minor versions may change the public API (DESIGN.md section 3).
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-22)
 
 - `World.unpartition(a, b)`: removes the cuts between `a` and `b` and nothing else.
   Unlike `heal`, swarm faults keep running. The `http` workload's nemesis uses it.
