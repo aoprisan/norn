@@ -167,6 +167,10 @@ const Cut = struct {
     a: u16,
     b: u16,
     weather: bool,
+
+    fn joins(c: Cut, a: u16, b: u16) bool {
+        return (c.a == a and c.b == b) or (c.a == b and c.b == a);
+    }
 };
 
 const Event = struct {
@@ -242,7 +246,7 @@ pub fn hostOfIp(n: *const Net, bytes: [4]u8, from: u16) ?u16 {
 
 pub fn reachable(n: *const Net, a: u16, b: u16) bool {
     if (a == b) return true;
-    for (n.cuts.items) |c| if ((c.a == a and c.b == b) or (c.a == b and c.b == a)) return false;
+    for (n.cuts.items) |c| if (c.joins(a, b)) return false;
     return true;
 }
 
@@ -268,8 +272,11 @@ fn fault(n: *Net, comptime kind: Faults.Kind) bool {
 // Partitions, crashes
 // ---------------------------------------------------------------------------------------
 
+/// A scenario cut, kept apart from swarm weather: a link that weather has already cut still
+/// gets its own entry, or the partition would end with the weather.
 pub fn cut(n: *Net, a: u16, b: u16) void {
-    if (a == b or !n.reachable(a, b)) return;
+    if (a == b) return;
+    for (n.cuts.items) |c| if (!c.weather and c.joins(a, b)) return;
     n.cuts.append(n.gpa, .{ .a = a, .b = b, .weather = false }) catch oom();
 }
 
@@ -279,7 +286,7 @@ pub fn uncut(n: *Net, a: u16, b: u16) void {
     var i: usize = 0;
     while (i < n.cuts.items.len) {
         const c = n.cuts.items[i];
-        if (!c.weather and ((c.a == a and c.b == b) or (c.a == b and c.b == a))) {
+        if (!c.weather and c.joins(a, b)) {
             _ = n.cuts.orderedRemove(i);
         } else i += 1;
     }
@@ -754,7 +761,8 @@ fn weather(n: *Net, now: u64) void {
     }
     if (!had) {
         const h: u16 = @intCast(n.prng.below(n.hosts.len));
-        for (0..n.hosts.len) |o| if (o != h and n.reachable(h, @intCast(o))) {
+        // Links the scenario has cut too: `unpartition` must not end the weather early.
+        for (0..n.hosts.len) |o| if (o != h) {
             n.cuts.append(n.gpa, .{ .a = h, .b = @intCast(o), .weather = true }) catch oom();
         };
     }

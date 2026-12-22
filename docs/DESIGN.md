@@ -109,6 +109,8 @@ As built in M3 (`src/Net.zig`; the `std.Io` ops are in `src/World.zig`):
 - Faults with `.swarm` (each on for about half the seeds): reset, short write, segment
   split (short reads), latency spike, and "weather": one host cut off from all others
   for 10ms-2s at a time. `heal` stops all of it.
+  Weather and the scenario's partitions are independent: a link is open only when
+  neither cuts it.
 - Blocking: a socket op that cannot complete waits on its host's network futex word,
   which the model bumps on every change. `Io.Batch` and `operateTimeout` use the same
   wait, with a deadline.

@@ -50,6 +50,7 @@ sim n=seeds workload="bank": check-zig
 # norn must find each workload's planted bug (--buggy), and the traced re-run of the
 # failing seed must fail the same way (same trace hash)
 find-bugs n=seeds: check-zig
+    mkdir -p zig-out
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload bank --buggy --expect-failure --trace zig-out/find-bugs-bank.log
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload log --buggy --expect-failure --trace zig-out/find-bugs-log.log
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload echo --buggy --expect-failure --trace zig-out/find-bugs-echo.log
@@ -69,6 +70,7 @@ cross: check-zig
 
 # aarch64 Linux under qemu user mode (needs qemu-aarch64-static; slow, not part of ci)
 aarch64: check-zig
+    mkdir -p zig-out
     zig test src/root.zig -target aarch64-linux -O ReleaseSafe --test-no-exec -femit-bin=zig-out/norn-test-aarch64
     qemu-aarch64-static zig-out/norn-test-aarch64
 
@@ -98,12 +100,18 @@ fmt-check:
 docs: check-zig
     zig build docs
 
-# everything CI runs
 # a panic in a simulated task must be followed by the seed
 panic-check: check-zig
     zig build panic-check
 
-ci: fmt-check test-all panic-check (determinism-all "200") (sim "200" "bank") (sim "200" "log") (sim "200" "echo") (sim "200" "kv") (sim "200" "http") (find-bugs "200") cross (swarm "200" "log") (swarm "200" "echo") (swarm "200" "kv") (swarm "200" "http")
+# everything CI runs, in three independent parts (.github/workflows/ci.yml runs them in parallel)
+ci: ci-tests ci-determinism ci-sims
+
+ci-tests: fmt-check test-all panic-check cross
+
+ci-determinism: (determinism-all "200") (swarm "200" "log") (swarm "200" "echo") (swarm "200" "kv") (swarm "200" "http")
+
+ci-sims: (sim "200" "bank") (sim "200" "log") (sim "200" "echo") (sim "200" "kv") (sim "200" "http") (find-bugs "200")
 
 clean:
     rm -rf .zig-cache zig-out trace-*.log

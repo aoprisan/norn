@@ -519,3 +519,23 @@ Open questions (for the owner):
     digests of workloads that partition: kv, http)?
 30. The SIGABRT handler is installed process-wide and stays. Restore the previous handler
     when no world is running, or leave it (it returns at once when no world is active)?
+
+## 2026-12-22: 0.2.0, partitions lost in swarm weather; hosted CI
+
+What:
+
+- Fixed question 29. `Net.cut` skipped a link that swarm weather had already cut, so the
+  partition ended when the weather did. A probe over 200 swarm seeds, one partition each,
+  lost it in 47. Weather had the mirror problem: it skipped links the scenario had cut,
+  so `unpartition` could end the weather early. The two are now separate layers. The new
+  test covers both orders and fails without the fix.
+- The correct workloads still pass 1000 swarm seeds each, `kv` and `http` also with
+  clock skew. Digests without faults are unchanged; swarm digests of workloads that
+  partition moved, and `docs/demo-run.md` has the new one.
+- `just find-bugs` failed on a fresh clone because `zig-out/` did not exist. The recipe
+  creates it now.
+- `.github/workflows/ci.yml`: `just ci` in three parallel parts, plus the tests natively
+  on aarch64 Linux and on macOS.
+
+What was hard: nothing in the repository failed because of the bug. The planted bugs were
+still found, since most seeds kept their partitions; only probing the link showed it.

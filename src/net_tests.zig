@@ -290,6 +290,51 @@ test "unpartition keeps swarm faults, heal ends them" {
     try testing.expect(any_faults);
 }
 
+/// Swarm weather and the scenario's cuts are separate layers over the same link: neither may
+/// hide or end the other. `on_top` counts partitions made while weather already cut the link.
+const WeatherLayers = struct {
+    var on_top: u32 = 0;
+    var under: u32 = 0;
+
+    fn tick(io: Io) anyerror!void {
+        while (true) try io.sleep(.fromMilliseconds(100), .awake);
+    }
+
+    fn weatherCut(w: *World) bool {
+        for (w.net.cuts.items) |c| if (c.weather) return true;
+        return false;
+    }
+
+    fn scenario(w: *World) !void {
+        try w.spawn("a", tick, .{w.io("a")});
+        try w.spawn("b", tick, .{w.io("b")});
+        try w.runFor(.fromMilliseconds(@intCast(500 + w.seed() % 2000)));
+        if (weatherCut(w)) on_top += 1;
+        try w.partition(&.{"a"}, &.{"b"});
+        try w.partition(&.{"b"}, &.{"a"}); // the same cut again: still one cut to remove
+        for (0..100) |_| {
+            try w.runFor(.fromMilliseconds(100));
+            if (w.net.reachable(0, 1)) return error.PartitionLost;
+        }
+        if (weatherCut(w)) under += 1;
+        try w.unpartition(&.{"a"}, &.{"b"});
+        for (0..100) |_| {
+            if (w.net.reachable(0, 1) == weatherCut(w)) return error.WrongLayer;
+            try w.runFor(.fromMilliseconds(100));
+        }
+        w.heal();
+        if (!w.net.reachable(0, 1)) return error.CutAfterHeal;
+    }
+};
+
+test "a partition outlasts the swarm weather it was made in" {
+    WeatherLayers.on_top = 0;
+    WeatherLayers.under = 0;
+    try harness.expectDeterministicFaults(WeatherLayers.scenario, &.{ "a", "b" }, harness.determinism_seeds, .must_vary, .swarm);
+    try testing.expect(WeatherLayers.on_top > 0);
+    try testing.expect(WeatherLayers.under > 0); // weather also starts behind a partition
+}
+
 test "a crashed and restarted server answers the old connection with a reset" {
     const S = struct {
         var outcome: ?anyerror = null;

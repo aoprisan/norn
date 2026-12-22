@@ -17,6 +17,11 @@ minor versions may change the public API (DESIGN.md section 3).
 - A panic in code under test is followed by the seed, step, task, host and a replay
   hint, under any test runner.
 
+- Fixed: a partition made while swarm weather already cut the same link was dropped, so
+  it ended with the weather. Partitions and weather are now independent. This changes
+  the swarm trace hashes of scenarios that call `partition`: seeds recorded on 0.1.0
+  may replay differently.
+
 ## 0.1.0 (2026-12-16)
 
 First release, for Zig 0.17.1.
