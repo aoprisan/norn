@@ -539,3 +539,8 @@ What:
 
 What was hard: nothing in the repository failed because of the bug. The planted bugs were
 still found, since most seeds kept their partitions; only probing the link showed it.
+
+First macOS run (question 24, half answered): on GitHub's aarch64 runner all 76 tests pass
+in Debug, ReleaseSafe and ReleaseFast with no change to the code, and the 200-seed swarm
+digests of `kv` and `http` equal those of x86_64 and aarch64 Linux. x86_64 macOS is still
+only compiled.

@@ -84,7 +84,8 @@ A ping-pong program with two fibers and the main context, on 256 KiB stacks:
   (`std.posix.mprotect` does not exist in 0.17; use `std.os.linux.mprotect` or
   `std.process.protectMemory`.)
 - Compiles for aarch64-linux, aarch64-macos and x86_64-macos. aarch64-linux runs under
-  qemu user mode (`just aarch64`, M6); macOS has not been run.
+  qemu user mode (`just aarch64`, M6); aarch64-linux and aarch64-macos also run
+  natively in CI. x86_64-macos has not been run.
 
 **Three more aarch64 bugs, found in M6** the first time the suite ran on aarch64 (qemu).
 Before that it had only been compiled. The first two are in std 0.17.1's aarch64 switch

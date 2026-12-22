@@ -61,7 +61,7 @@ find-bugs n=seeds: check-zig
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload log --buggy --faults swarm --clock-skew --expect-failure --trace zig-out/find-bugs-log-swarm.log
     zig build sim -Doptimize=ReleaseSafe -- --seeds {{n}} --workload http --buggy --faults swarm --clock-skew --expect-failure --trace zig-out/find-bugs-http-swarm.log
 
-# macOS: compile everything, tests included, for both archs (cannot run them here)
+# macOS: compile everything, tests included, for both archs (CI also runs the tests on aarch64)
 cross: check-zig
     zig build -Dtarget=aarch64-macos
     zig build -Dtarget=x86_64-macos

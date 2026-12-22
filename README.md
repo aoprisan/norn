@@ -39,8 +39,8 @@ from the environment you pass it, so `NORN_SEED=0x... zig build test` replays a 
 > Status: 0.1.0. M1-M6 are done: scheduler and virtual time, disk with crash and restart,
 > TCP-like network with partitions, UDP, per-host clock skew, the runner with
 > shrinking, and the launch demo below. `World.spawnMain` runs an unchanged `main`, and
-> the `http` workload runs a `std.http` server and clients inside norn. Tested on Linux x86_64 and aarch64 (under qemu, same digests);
-> macOS builds but is untested at runtime. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
+> the `http` workload runs a `std.http` server and clients inside norn. Tested on Linux x86_64 and aarch64
+> and on macOS aarch64 (same digests); macOS x86_64 builds but is untested at runtime. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
 
 ## Use it in your project
 
@@ -246,7 +246,7 @@ stale read happens. [docs/blog-draft.md](docs/blog-draft.md) is the launch post 
 ## Requirements
 
 - Zig 0.17.x
-- Linux x86_64 / aarch64 first; macOS next.
+- Linux x86_64 or aarch64, or macOS aarch64. macOS x86_64 compiles but has not been run.
 
 ## License
 
