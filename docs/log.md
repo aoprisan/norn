@@ -483,3 +483,64 @@ Open questions (for the owner):
     like the workload's oracle) is fine; but an `Io.Mutex` living outside the process and
     held by a killed task stays locked. Document, or detect?
 
+
+## 2026-12-16: 0.2.0, diagnostics for bifrost
+
+What: open questions 19, 27, 2 and 7.
+
+- `World.unpartition(a, b)` removes the scenario's cuts between `a` and `b` and leaves
+  everything else: other cuts, swarm weather, faults. The `http` nemesis now ends each
+  cut on time and heals once at the end.
+- Leak reports: a process has two tracked allocators now, `init.gpa` (checked when `main`
+  returns) and one for what norn builds (arena, argv, environment), which never counts.
+  Reports give counts and bytes only, never addresses, so they are deterministic.
+- `norn.logFn` and `src/test_runner.zig`. A library cannot set `std_options`: only the
+  root file can, and under `zig build test` that is the test runner. A custom runner
+  (`.test_runner = .{ .path = norn_dep.path("src/test_runner.zig"), .mode = .simple }`)
+  can `@import("norn")` and gets the same module instance as the tests, so it sees the
+  running world. Checked from a consumer project: a test whose simulated code logs at
+  `.err` fails 50 times over under std's runner and passes under norn's.
+- Panics: `std.debug.defaultPanic` calls `crashHandler` on `std.Options.debug_io`, the
+  process-wide `Threaded`, not on norn's `Io`, so that hook never reaches norn. But it
+  ends in `abort`, which raises SIGABRT before anything else, so a SIGABRT handler
+  (installed the first time a world runs) prints the seed after std's stack trace.
+  `zig build panic-check` runs a program that panics in a task and checks the output.
+
+What was hard: finding a hook for panics and logs that works without the root file.
+There is none for logs; for panics, SIGABRT is the only point every root shares.
+
+Found on the way: `Net.cut` skips a pair that is already unreachable, which includes a
+swarm weather cut. A scenario partition made during weather is then lost when the
+weather ends. Fixing it changes swarm digests; left for a decision (question 29).
+
+Open questions (for the owner):
+
+29. Fix `Net.cut` so a scenario cut made during swarm weather is kept (changes swarm
+    digests of workloads that partition: kv, http)?
+30. The SIGABRT handler is installed process-wide and stays. Restore the previous handler
+    when no world is running, or leave it (it returns at once when no world is active)?
+
+## 2026-12-22: 0.2.0, partitions lost in swarm weather; hosted CI
+
+What:
+
+- Fixed question 29. `Net.cut` skipped a link that swarm weather had already cut, so the
+  partition ended when the weather did. A probe over 200 swarm seeds, one partition each,
+  lost it in 47. Weather had the mirror problem: it skipped links the scenario had cut,
+  so `unpartition` could end the weather early. The two are now separate layers. The new
+  test covers both orders and fails without the fix.
+- The correct workloads still pass 1000 swarm seeds each, `kv` and `http` also with
+  clock skew. Digests without faults are unchanged; swarm digests of workloads that
+  partition moved, and `docs/demo-run.md` has the new one.
+- `just find-bugs` failed on a fresh clone because `zig-out/` did not exist. The recipe
+  creates it now.
+- `.github/workflows/ci.yml`: `just ci` in three parallel parts, plus the tests natively
+  on aarch64 Linux and on macOS.
+
+What was hard: nothing in the repository failed because of the bug. The planted bugs were
+still found, since most seeds kept their partitions; only probing the link showed it.
+
+First macOS run (question 24, half answered): on GitHub's aarch64 runner all 76 tests pass
+in Debug, ReleaseSafe and ReleaseFast with no change to the code, and the 200-seed swarm
+digests of `kv` and `http` equal those of x86_64 and aarch64 Linux. x86_64 macOS is still
+only compiled.

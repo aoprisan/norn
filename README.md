@@ -39,8 +39,8 @@ from the environment you pass it, so `NORN_SEED=0x... zig build test` replays a 
 > Status: 0.1.0. M1-M6 are done: scheduler and virtual time, disk with crash and restart,
 > TCP-like network with partitions, UDP, per-host clock skew, the runner with
 > shrinking, and the launch demo below. `World.spawnMain` runs an unchanged `main`, and
-> the `http` workload runs a `std.http` server and clients inside norn. Tested on Linux x86_64 and aarch64 (under qemu, same digests);
-> macOS builds but is untested at runtime. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
+> the `http` workload runs a `std.http` server and clients inside norn. Tested on Linux x86_64 and aarch64
+> and on macOS aarch64 (same digests); macOS x86_64 builds but is untested at runtime. See [docs/DESIGN.md](docs/DESIGN.md) for the plan and API sketch.
 
 ## Use it in your project
 
@@ -64,13 +64,17 @@ That adds an entry like this to your `build.zig.zon`:
 Wire the module into your tests in `build.zig`:
 
 ```zig
-const norn = b.dependency("norn", .{ .target = target, .optimize = optimize }).module("norn");
-const sim_tests = b.addTest(.{ .root_module = b.createModule(.{
-    .root_source_file = b.path("src/sim_test.zig"),
-    .target = target,
-    .optimize = optimize,
-    .imports = &.{.{ .name = "norn", .module = norn }},
-}) });
+const norn_dep = b.dependency("norn", .{ .target = target, .optimize = optimize });
+const sim_tests = b.addTest(.{
+    .root_module = b.createModule(.{
+        .root_source_file = b.path("src/sim_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "norn", .module = norn_dep.module("norn") }},
+    }),
+    // Optional, recommended: see "Logs" below.
+    .test_runner = .{ .path = norn_dep.path("src/test_runner.zig"), .mode = .simple },
+});
 b.step("test", "Run tests").dependOn(&b.addRunArtifact(sim_tests).step);
 ```
 
@@ -103,6 +107,34 @@ test "a scenario runs under norn" {
 replay it: `NORN_SEED=0x... zig build test`. (Zig caches a passing test run but never a
 failed one, so the replay runs again.)
 
+### Logs
+
+`std.log` goes wherever the root file's `std_options.logFn` says, and under
+`zig build test` the root file is the test runner. std's runner prints every line to
+the real stderr and fails any test that logs at `.err`, which code under injected
+faults does on purpose. norn's runner (`src/test_runner.zig`, wired above) installs
+`norn.logFn` instead: a line logged by simulated code goes to its host's stderr, into the
+trace as a `log` event, and into the failure report, which ends with the last lines each
+host logged. Outside a simulation it behaves like std's runner. In a sim binary of your
+own, set `pub const std_options: std.Options = .{ .logFn = norn.logFn };`.
+
+### Panics
+
+A panic in code under test ends the process. norn adds two lines after std's panic
+message and stack trace, from a SIGABRT handler, so it works under any test runner:
+
+```
+norn: the panic above happened in seed 0x0000000000001234, step 2, t=5ms virtual, task 1 on host cl
+norn: replay it with NORN_SEED=0x0000000000001234 (norn.run) or --seed 0x0000000000001234 (sim runner)
+```
+
+### Partitions
+
+`partition(a, b)` cuts hosts apart, `unpartition(a, b)` removes just those cuts, and
+`heal()` removes every cut and turns every fault off for the rest of the run (to check
+liveness). A nemesis that cuts and restores links on its own schedule uses
+`unpartition`, so swarm faults keep running.
+
 ### Run an unchanged `main`
 
 `World.spawnMain` starts a program's `main` as the process of a host, with an
@@ -128,13 +160,17 @@ fn scenario(w: *norn.World) !void {
 Every form start.zig accepts works: `main()`, `main(Init.Minimal)` or `main(Init)`,
 returning void, `!void`, `noreturn`, `u8` or `!u8`. The exit code goes into the trace.
 An error from `main` fails the run; pass `.on_error = .exit` to get start.zig's
-behaviour instead (`error: Name` on the host's stderr, exit code 1). When `main` returns,
+behaviour instead (`error: Name` on the host's stderr, exit code 1). Memory still
+allocated from `init.gpa` when `main` returns fails the run too, like
+`std.testing.allocator` (`.on_leak = .warn` or `.ignore` to relax it; the arena does not
+count). When `main` returns,
 the tasks it started stop and the files and sockets it left open close, as when a real
 process exits.
 
 Some things escape `init` and norn cannot catch them: `std.process.exit` (and `fatal`,
 `abort`) ends the whole test process, `std.Thread.spawn` starts real threads,
-`std.debug.print` and the default `std.log` write to the real stderr, and the app's
+`std.debug.print` writes to the real stderr (and `std.log` too, unless `norn.logFn` is
+installed, see "Logs"), and the app's
 `std_options` are ignored, since the root file is the test runner, not the app.
 [docs/main-entry.md](docs/main-entry.md) has the details.
 
@@ -210,7 +246,7 @@ stale read happens. [docs/blog-draft.md](docs/blog-draft.md) is the launch post 
 ## Requirements
 
 - Zig 0.17.x
-- Linux x86_64 / aarch64 first; macOS next.
+- Linux x86_64 or aarch64, or macOS aarch64. macOS x86_64 compiles but has not been run.
 
 ## License
 

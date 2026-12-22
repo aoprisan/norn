@@ -64,7 +64,7 @@ const Forms = struct {
     }
 
     fn juicyU8(init: std.process.Init) !u8 {
-        // Leaked on purpose: the process memory goes when the process does.
+        // Leaked on purpose: a leak report, then the memory goes with the process.
         _ = try init.gpa.alloc(u8, 100);
         _ = try init.arena.allocator().alloc(u8, 1000);
         if (init.environ_map.get("FAIL") != null) return error.Boom;
@@ -86,7 +86,7 @@ test "spawnMain runs every main form start.zig accepts" {
         .args = &.{ "app", "--flag" },
         .env = &.{.{ .name = "GREETING", .value = "hi" }},
     });
-    try w.spawnMain("d", Forms.juicyU8, .{});
+    try w.spawnMain("d", Forms.juicyU8, .{ .on_leak = .ignore });
     try w.spawnMain("e", Forms.forever, .{});
     try w.runFor(.fromSeconds(10));
     try testing.expectEqual(1, Forms.ran);
@@ -126,7 +126,7 @@ test "an error from main fails the run, or exits 1 with on_error = .exit" {
     {
         const w = try World.init(testing.allocator, .{ .hosts = one_host });
         defer w.deinit();
-        try w.spawnMain("a", Forms.juicyU8, .{ .env = fail_env, .on_error = .exit });
+        try w.spawnMain("a", Forms.juicyU8, .{ .env = fail_env, .on_error = .exit, .on_leak = .ignore });
         try w.runFor(.fromSeconds(1));
         try testing.expectEqual(1, w.exitCode("a"));
         try testing.expectEqualStrings("error: Boom\n", hostErr(w, "a"));
@@ -141,6 +141,48 @@ test "the exit code is in the trace" {
     try w.spawnMain("b", Forms.minimalU8, .{ .args = &.{ "p", "3" }, .env = &.{.{ .name = "CODE", .value = "0" }} });
     try w.runFor(.fromSeconds(1));
     try testing.expect(std.mem.indexOf(u8, out.buffered(), " b task=1 exit code=3\n") != null);
+}
+
+test "memory left in init.gpa when main returns is a leak; the arena is not" {
+    const S = struct {
+        fn tidy(init: std.process.Init) !void {
+            // Arena memory and the environment map are freed by norn, never leaks.
+            _ = try init.arena.allocator().alloc(u8, 4096);
+            try init.environ_map.put("ADDED", "by main");
+            const x = try init.gpa.alloc(u8, 10);
+            init.gpa.free(x);
+        }
+    };
+    {
+        const w = try World.init(testing.allocator, .{ .hosts = one_host });
+        defer w.deinit();
+        try w.spawnMain("a", S.tidy, .{});
+        try w.runFor(.fromSeconds(1));
+        try testing.expectEqual(0, w.exitCode("a"));
+    }
+    {
+        // Default: the run fails, and the report says how much.
+        const w = try World.init(testing.allocator, .{ .hosts = one_host });
+        defer w.deinit();
+        try w.spawnMain("a", Forms.juicyU8, .{});
+        try testing.expectError(error.TaskFailed, w.runFor(.fromSeconds(1)));
+        try testing.expectEqualStrings("MemoryLeak", w.failure.?.err);
+        var buf: [16 * 1024]u8 = undefined;
+        var out: Io.Writer = .fixed(&buf);
+        try w.writeReport(&out);
+        try testing.expect(std.mem.indexOf(u8, out.buffered(), "main on a leaked 1 allocation(s), 100 bytes\n") != null);
+    }
+    {
+        // .ignore: only the trace has it.
+        var buf: [64 * 1024]u8 = undefined;
+        var out: Io.Writer = .fixed(&buf);
+        const w = try World.init(testing.allocator, .{ .hosts = one_host, .trace_out = &out });
+        defer w.deinit();
+        try w.spawnMain("a", Forms.juicyU8, .{ .on_leak = .ignore });
+        try w.runFor(.fromSeconds(1));
+        try testing.expectEqual(7, w.exitCode("a"));
+        try testing.expect(std.mem.indexOf(u8, out.buffered(), " leak allocations=1 bytes=100\n") != null);
+    }
 }
 
 // ---------------------------------------------------------------------------------------

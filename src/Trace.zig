@@ -31,6 +31,9 @@ pub const Kind = enum(u8) {
     partition,
     heal,
     exit,
+    unpartition,
+    leak,
+    log,
 };
 
 pub const Event = struct {

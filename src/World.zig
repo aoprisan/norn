@@ -4,6 +4,7 @@
 //! calls `runFor` / `runUntil`) runs on the original stack and drives the scheduler.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
@@ -89,8 +90,20 @@ pub const MainOptions = struct {
     /// The whole environment. Nothing is inherited from the real process.
     env: []const EnvVar = &.{},
     on_error: OnError = .fail,
+    /// What to do with `init.gpa` memory still allocated when `main` returns. The arena,
+    /// argv and environment are freed by norn and never count.
+    on_leak: OnLeak = .fail,
 
     pub const EnvVar = struct { name: []const u8, value: []const u8 };
+    pub const OnLeak = enum {
+        /// The run fails with `error.TaskFailed` (task error `MemoryLeak`), like a test
+        /// using `std.testing.allocator`.
+        fail,
+        /// One line on the real stderr, with host and seed; the run goes on.
+        warn,
+        /// Only the trace records it.
+        ignore,
+    };
     pub const OnError = enum {
         /// An error returned by `main` fails the run with `error.TaskFailed`.
         fail,
@@ -154,6 +167,8 @@ const Failure = struct {
     err: []const u8,
 };
 
+const Leak = struct { count: usize = 0, bytes: usize = 0 };
+
 const ClockBase = struct {
     real: i96,
     awake: i96,
@@ -188,6 +203,8 @@ const Host = struct {
     main: ?*Process = null,
     /// Exit code of the last `main` that returned.
     exit_code: ?u8 = null,
+    /// What the last `main` that returned left allocated in `init.gpa`, for the report.
+    leaked: Leak = .{},
 
     pub fn io(h: *Host) Io {
         return .{ .userdata = h, .vtable = &vtable };
@@ -481,6 +498,20 @@ pub fn partition(w: *World, a: []const []const u8, b: []const []const u8) Partit
     w.trace.record(.{ .step = w.step, .time = w.vt, .host = 0, .task = 0, .kind = .partition, .arg = w.net.cuts.items.len });
 }
 
+/// Removes the cuts `partition` made between every host in `a` and every host in `b`,
+/// both ways. Other cuts, swarm weather and every fault stay, so a nemesis can end one
+/// partition without ending the faults the way `heal` does.
+pub fn unpartition(w: *World, a: []const []const u8, b: []const []const u8) PartitionError!void {
+    for (a) |x| {
+        const ha = w.hostByName(x) orelse return error.UnknownHost;
+        for (b) |y| {
+            const hb = w.hostByName(y) orelse return error.UnknownHost;
+            w.net.uncut(ha.index, hb.index);
+        }
+    }
+    w.trace.record(.{ .step = w.step, .time = w.vt, .host = 0, .task = 0, .kind = .unpartition, .arg = w.net.cuts.items.len });
+}
+
 /// Removes every partition and turns every fault off (disk and network), for the rest of
 /// the run: what is left to check is liveness.
 pub fn heal(w: *World) void {
@@ -531,6 +562,29 @@ pub fn seed(w: *World) u64 {
     return w.seed_value;
 }
 
+/// A `std.Options.logFn`. Inside a simulated task, the line goes to that task's host:
+/// appended to its stderr (in std's default format, without colors), recorded in the
+/// trace as a `log` event, and shown in `writeReport`. Anywhere else (the scenario, a
+/// test outside any world), it goes to `std.log.defaultLog`. The root file has to install
+/// it; under `zig build test` that is norn's test runner (`src/test_runner.zig`).
+pub fn logFn(
+    comptime level: std.log.Level,
+    comptime scope: @EnumLiteral(),
+    comptime format: []const u8,
+    args: anytype,
+) void {
+    const w = active orelse return std.log.defaultLog(level, scope, format, args);
+    const t = w.current orelse return std.log.defaultLog(level, scope, format, args);
+    const h = t.host;
+    const prefix = comptime level.asText() ++ (if (scope == .default) ": " else "(" ++ @tagName(scope) ++ "): ");
+    const start_len = h.stderr.items.len;
+    var aw: Io.Writer.Allocating = .fromArrayList(w.gpa, &h.stderr);
+    aw.writer.print(prefix ++ format ++ "\n", args) catch @panic("norn: out of memory");
+    h.stderr = aw.toArrayList();
+    const hash = std.hash.Wyhash.hash(2, h.stderr.items[start_len..]);
+    w.record(t, .log, @as(u64, @backingInt(level)) << 56 | (hash & ((1 << 56) - 1)));
+}
+
 /// Hash of everything that happened so far. Same seed, same program: same hash.
 pub fn traceHash(w: *World) u64 {
     return w.trace.hash();
@@ -561,6 +615,10 @@ pub fn writeReport(w: *World, out: *Io.Writer) Io.Writer.Error!void {
         if (t.state == .blocked) try out.print(", waiting: {t}", .{t.wait});
         try out.writeByte('\n');
     }
+    for (w.hosts) |*h| if (h.leaked.count > 0) try out.print("  main on {s} leaked {d} allocation(s), {d} bytes\n", .{
+        h.name, h.leaked.count, h.leaked.bytes,
+    });
+    for (w.hosts) |*h| try writeTail(out, h.name, h.stderr.items);
     var buf: [Trace.ring_len]Trace.Event = undefined;
     const events = w.trace.tail(&buf);
     if (events.len > 0) {
@@ -570,6 +628,25 @@ pub fn writeReport(w: *World, out: *Io.Writer) Io.Writer.Error!void {
             try w.writeEvent(e, out);
         }
     }
+}
+
+/// The last lines a host wrote to stderr: its logs (through `norn.logFn`) and errors.
+fn writeTail(out: *Io.Writer, host: []const u8, text: []const u8) Io.Writer.Error!void {
+    const max_lines = 12;
+    if (text.len == 0) return;
+    var start = text.len;
+    var lines: usize = 0;
+    // Skip a final newline, then walk back over `max_lines` lines.
+    if (text[start - 1] == '\n') start -= 1;
+    while (start > 0 and lines < max_lines) {
+        start -= 1;
+        if (text[start] == '\n') lines += 1;
+    }
+    if (lines == max_lines) start += 1;
+    const cut = text[start..];
+    try out.print("  stderr of {s}{s}:\n", .{ host, if (start > 0) " (last lines)" else "" });
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cut, "\n"), '\n');
+    while (it.next()) |line| try out.print("    | {s}\n", .{line});
 }
 
 fn maskFaults(keep: FaultKinds, disk: *DiskFaults, network: *Net.Faults) void {
@@ -643,7 +720,7 @@ fn emitEvent(context: *anyopaque, e: Trace.Event) void {
 /// One trace event as a line: step, virtual time, host, task, kind, decoded detail.
 fn writeEvent(w: *const World, e: Trace.Event, out: *Io.Writer) Io.Writer.Error!void {
     const host = switch (e.kind) {
-        .clock, .partition, .heal => "-",
+        .clock, .partition, .unpartition, .heal => "-",
         else => if (e.host < w.hosts.len) w.hosts[e.host].name else "?",
     };
     try out.print("{d:>8} t={f} {s}", .{ e.step, ns(e.time), host });
@@ -661,7 +738,9 @@ fn writeEvent(w: *const World, e: Trace.Event, out: *Io.Writer) Io.Writer.Error!
         .wake => try out.print(" {s}", .{Op.name(Task.WakeReason, e.arg)}),
         .output => try out.print(" hash=0x{x:0>16}", .{e.arg}),
         .fault => try out.print(" {s}", .{Op.name(DiskFaults.Kind, e.arg)}),
-        .partition => try out.print(" cuts={d}", .{e.arg}),
+        .partition, .unpartition => try out.print(" cuts={d}", .{e.arg}),
+        .leak => try out.print(" allocations={d} bytes={d}", .{ e.arg >> 40, e.arg & ((1 << 40) - 1) }),
+        .log => try out.print(" {s} hash=0x{x:0>14}", .{ Op.name(std.log.Level, e.arg >> 56), e.arg & ((1 << 56) - 1) }),
         .disk => try out.print(" {s} ino={d}", .{ Op.name(DiskOp, e.arg >> 56), e.arg & ((1 << 56) - 1) }),
         .net => {
             const op = std.enums.fromInt(NetOp, e.arg >> 56) orelse return out.writeAll(" ?\n");
@@ -689,6 +768,49 @@ fn writeEvent(w: *const World, e: Trace.Event, out: *Io.Writer) Io.Writer.Error!
 }
 
 // ---------------------------------------------------------------------------------------
+// Panics
+// ---------------------------------------------------------------------------------------
+
+/// A panic in code under test ends the process: std prints the message and stack trace,
+/// then calls `abort`, and the seed is lost. A panic handler would need the root file,
+/// which under `zig build test` is std's test runner. `abort` raises SIGABRT first, so a
+/// SIGABRT handler can say which seed was running, after std's own output, on any root.
+/// It only reads the world and writes to fd 2: it changes nothing the simulation sees.
+const PanicNote = struct {
+    var installed: std.atomic.Value(bool) = .init(false);
+
+    fn install() void {
+        switch (builtin.os.tag) {
+            .linux, .macos => {},
+            else => return,
+        }
+        if (installed.swap(true, .monotonic)) return;
+        const act: std.posix.Sigaction = .{
+            .handler = .{ .handler = handle },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(.ABRT, &act, null);
+    }
+
+    fn handle(_: std.posix.SIG) callconv(.c) void {
+        // abort() goes on to the default action when this returns.
+        const w = active orelse return;
+        var buf: [512]u8 = undefined;
+        var out: Io.Writer = .fixed(&buf);
+        out.print("norn: the panic above happened in seed 0x{x:0>16}, step {d}, t={f} virtual", .{
+            w.seed_value, w.step, ns(w.vt),
+        }) catch {};
+        if (w.current) |t| out.print(", task {d} on host {s}", .{ t.id, t.host.name }) catch {};
+        out.print("\nnorn: replay it with NORN_SEED=0x{x:0>16} (norn.run) or --seed 0x{x:0>16} (sim runner)\n", .{
+            w.seed_value, w.seed_value,
+        }) catch {};
+        const text = out.buffered();
+        _ = std.posix.system.write(2, text.ptr, text.len);
+    }
+};
+
+// ---------------------------------------------------------------------------------------
 // Scheduler
 // ---------------------------------------------------------------------------------------
 
@@ -696,6 +818,7 @@ const DriveResult = enum { cond_true, quiescent, reached_limit };
 
 fn drive(w: *World, limit: u64, cond: ?*const fn (*World) bool) RunError!DriveResult {
     assert(w.current == null); // runFor/runUntil must not be called from a task
+    PanicNote.install();
     const prev_active = active;
     active = w;
     defer active = prev_active;
@@ -1037,7 +1160,12 @@ const Process = struct {
     task: u32 = 0,
     on_error: MainOptions.OnError,
     io: Io = undefined,
+    on_leak: MainOptions.OnLeak,
+    /// `init.gpa`: what is still here when `main` returns is a leak.
     mem: ProcessMemory,
+    /// Everything norn allocates for the process (arena, argv, environment). Freed with
+    /// it, never reported.
+    sys: ProcessMemory,
     arena: std.heap.ArenaAllocator,
     argv: std.process.Args.Vector,
     block: std.process.Environ.Block,
@@ -1050,14 +1178,16 @@ const Process = struct {
         p.* = .{
             .id = id,
             .on_error = opts.on_error,
+            .on_leak = opts.on_leak,
             .mem = .{ .backing = gpa },
+            .sys = .{ .backing = gpa },
             .arena = undefined,
             .argv = &.{},
             .block = .empty,
             .environ_map = undefined,
         };
         errdefer p.destroy(gpa);
-        const a = p.mem.allocator();
+        const a = p.sys.allocator();
         p.arena = .init(a);
         p.environ_map = .init(a);
         const names: []const []const u8 = if (opts.args.len == 0) &.{host_name} else opts.args;
@@ -1074,6 +1204,7 @@ const Process = struct {
     /// reclaiming a dead process.
     fn destroy(p: *Process, gpa: Allocator) void {
         p.mem.deinit();
+        p.sys.deinit();
         gpa.destroy(p);
     }
 };
@@ -1181,6 +1312,26 @@ fn callMain(w: *World, p: *Process, comptime main: anytype) u8 {
     }
 }
 
+/// Like `DebugAllocator` after start.zig's `main` returns, but in numbers only: addresses
+/// would differ between runs.
+fn checkLeaks(w: *World, t: *Task, p: *Process) void {
+    var leak: Leak = .{};
+    for (p.mem.live.values()) |b| {
+        leak.count += 1;
+        leak.bytes += b.len;
+    }
+    t.host.leaked = leak;
+    if (leak.count == 0) return;
+    w.record(t, .leak, @as(u64, @min(leak.count, (1 << 24) - 1)) << 40 | @min(leak.bytes, (1 << 40) - 1));
+    switch (p.on_leak) {
+        .fail => w.fail("MemoryLeak"),
+        .warn => std.debug.print("norn: main on host {s} leaked {d} allocation(s), {d} bytes (seed 0x{x:0>16})\n", .{
+            t.host.name, leak.count, leak.bytes, w.seed_value,
+        }),
+        .ignore => {},
+    }
+}
+
 fn mainError(w: *World, p: *Process, name: []const u8) u8 {
     switch (p.on_error) {
         .fail => w.fail(name),
@@ -1233,6 +1384,7 @@ fn exitProcess(w: *World, code: u8) void {
     } else h.stderr_mutex = .init;
     h.exit_code = code;
     w.record(t, .exit, code);
+    w.checkLeaks(t, p);
     h.main = null;
     p.destroy(w.gpa);
 }

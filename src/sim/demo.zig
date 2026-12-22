@@ -4,6 +4,8 @@
 const std = @import("std");
 const runner = @import("main.zig");
 
+pub const std_options = runner.std_options;
+
 pub fn main(init: std.process.Init) !u8 {
     return runner.mainWith(init, .kv);
 }

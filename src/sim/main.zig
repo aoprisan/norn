@@ -171,6 +171,9 @@ fn usage(out: *Io.Writer) error{ Usage, WriteFailed } {
     return error.Usage;
 }
 
+/// `std.log` from simulated code goes to its host: into the trace and the failure report.
+pub const std_options: std.Options = .{ .logFn = norn.logFn };
+
 pub fn main(init: std.process.Init) !u8 {
     return mainWith(init, .bank);
 }

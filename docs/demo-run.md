@@ -99,7 +99,7 @@ writes at 16115-16116) go into the partition. c3 receives 34 at t=1.98s.
 
 ```
 $ zig-out/bin/norn-demo --seeds 1000 --faults swarm
-1000 seeds ok, digest 0x26a30bfac159f76c
+1000 seeds ok, digest 0x7c7d0aed40128fff
 
 $ zig-out/bin/norn-demo --seeds 1000 --bug no-fsync
 seed 0x9e3779b97f4a7c15 FAIL: error.ClientsStuck: 80 writes acknowledged, 244 reads checked, 29 client retries, 159 node restarts after errors

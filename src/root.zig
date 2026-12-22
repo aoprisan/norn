@@ -12,6 +12,10 @@ pub const FaultKind = World.FaultKind;
 pub const FaultKinds = World.FaultKinds;
 pub const TraceMode = @import("Trace.zig").Mode;
 
+/// Install as `std_options.logFn` in a root file you control (a sim binary), or use norn's
+/// test runner (`src/test_runner.zig`) under `zig build test`. See `World.logFn`.
+pub const logFn = World.logFn;
+
 /// Called by every `std.Io` operation norn does not model. Never falls back to real I/O.
 pub fn unsupported(comptime op: []const u8) noreturn {
     if (World.active) |w| std.debug.panic(

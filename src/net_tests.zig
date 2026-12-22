@@ -221,6 +221,120 @@ test "a long partition times a connection out" {
 
 // ---------------------------------------------------------------------------------------
 
+/// Two clients ping a server. Both are cut off; `unpartition` lets one back in. The other
+/// stays cut off.
+const Unpartition = struct {
+    var pongs: [2]u32 = .{ 0, 0 };
+
+    fn server(io: Io) anyerror!void {
+        var srv = try listenAny(io, echo_port);
+        defer srv.deinit(io);
+        while (true) {
+            const s = try srv.accept(io);
+            _ = try io.concurrent(echoConn, .{ io, s });
+        }
+    }
+
+    fn client(io: Io, i: usize) anyerror!void {
+        const s = try connectTo(io, "srv", echo_port);
+        defer s.close(io);
+        var buf: [4]u8 = undefined;
+        while (true) {
+            writeAll(io, s, "ping") catch return;
+            var got: usize = 0;
+            while (got < 4) {
+                const n = readSome(io, s, buf[got..]) catch return;
+                if (n == 0) return;
+                got += n;
+            }
+            pongs[i] += 1;
+            try io.sleep(.fromSeconds(1), .awake);
+        }
+    }
+
+    fn scenario(w: *World) !void {
+        pongs = .{ 0, 0 };
+        try w.spawn("srv", server, .{w.io("srv")});
+        try w.spawn("c1", client, .{ w.io("c1"), 0 });
+        try w.spawn("c2", client, .{ w.io("c2"), 1 });
+        try w.runFor(.fromSeconds(3));
+        try w.partition(&.{ "c1", "c2" }, &.{"srv"});
+        try w.runFor(.fromSeconds(2));
+        const before = pongs;
+        try w.unpartition(&.{"c1"}, &.{"srv"});
+        try w.runFor(.fromSeconds(5));
+        if (pongs[0] <= before[0]) return error.NoTrafficAfterUnpartition;
+        if (pongs[1] != before[1]) return error.TrafficThroughPartition;
+        if (w.net.reachable(2, 0)) return error.OtherCutRemoved;
+        if (!w.net.reachable(1, 0)) return error.CutStillThere;
+    }
+};
+
+test "unpartition lifts one partition and leaves the others" {
+    try harness.expectDeterministic(Unpartition.scenario, &.{ "srv", "c1", "c2" }, harness.determinism_seeds, .must_vary);
+}
+
+test "unpartition keeps swarm faults, heal ends them" {
+    var any_faults = false;
+    for (0..50) |i| {
+        const w = try World.init(testing.allocator, .{ .seed = i + 1, .hosts = &.{ "a", "b" }, .faults = .swarm });
+        defer w.deinit();
+        try w.partition(&.{"a"}, &.{"b"});
+        try w.unpartition(&.{"a"}, &.{"b"});
+        try testing.expect(std.meta.eql(w.net.faults, w.drawn.net));
+        if (!std.meta.eql(w.net.faults, @as(@TypeOf(w.net.faults), .{}))) any_faults = true;
+        try testing.expectError(error.UnknownHost, w.unpartition(&.{"zz"}, &.{"b"}));
+        w.heal();
+        try testing.expect(std.meta.eql(w.net.faults, @as(@TypeOf(w.net.faults), .{})));
+    }
+    try testing.expect(any_faults);
+}
+
+/// Swarm weather and the scenario's cuts are separate layers over the same link: neither may
+/// hide or end the other. `on_top` counts partitions made while weather already cut the link.
+const WeatherLayers = struct {
+    var on_top: u32 = 0;
+    var under: u32 = 0;
+
+    fn tick(io: Io) anyerror!void {
+        while (true) try io.sleep(.fromMilliseconds(100), .awake);
+    }
+
+    fn weatherCut(w: *World) bool {
+        for (w.net.cuts.items) |c| if (c.weather) return true;
+        return false;
+    }
+
+    fn scenario(w: *World) !void {
+        try w.spawn("a", tick, .{w.io("a")});
+        try w.spawn("b", tick, .{w.io("b")});
+        try w.runFor(.fromMilliseconds(@intCast(500 + w.seed() % 2000)));
+        if (weatherCut(w)) on_top += 1;
+        try w.partition(&.{"a"}, &.{"b"});
+        try w.partition(&.{"b"}, &.{"a"}); // the same cut again: still one cut to remove
+        for (0..100) |_| {
+            try w.runFor(.fromMilliseconds(100));
+            if (w.net.reachable(0, 1)) return error.PartitionLost;
+        }
+        if (weatherCut(w)) under += 1;
+        try w.unpartition(&.{"a"}, &.{"b"});
+        for (0..100) |_| {
+            if (w.net.reachable(0, 1) == weatherCut(w)) return error.WrongLayer;
+            try w.runFor(.fromMilliseconds(100));
+        }
+        w.heal();
+        if (!w.net.reachable(0, 1)) return error.CutAfterHeal;
+    }
+};
+
+test "a partition outlasts the swarm weather it was made in" {
+    WeatherLayers.on_top = 0;
+    WeatherLayers.under = 0;
+    try harness.expectDeterministicFaults(WeatherLayers.scenario, &.{ "a", "b" }, harness.determinism_seeds, .must_vary, .swarm);
+    try testing.expect(WeatherLayers.on_top > 0);
+    try testing.expect(WeatherLayers.under > 0); // weather also starts behind a partition
+}
+
 test "a crashed and restarted server answers the old connection with a reset" {
     const S = struct {
         var outcome: ?anyerror = null;

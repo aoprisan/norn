@@ -3,7 +3,28 @@
 All notable changes to norn. Versions follow [semver](https://semver.org); until 1.0,
 minor versions may change the public API (DESIGN.md section 3).
 
-## 0.1.0 (unreleased)
+## 0.2.0 (unreleased)
+
+- `World.unpartition(a, b)`: removes the cuts between `a` and `b` and nothing else.
+  Unlike `heal`, swarm faults keep running. The `http` workload's nemesis uses it.
+- Leak reports for `spawnMain`: memory left in `init.gpa` when `main` returns fails the
+  run (`MainOptions.on_leak = .fail`, the default), or warns (`.warn`), or is only
+  recorded (`.ignore`). A `leak` trace event either way; the report names the host.
+- `norn.logFn` and a test runner, `src/test_runner.zig`: `std.log` from simulated code
+  goes to its host's stderr, the trace (`log` events) and the failure report, and an
+  `.err` line under injected faults no longer fails the test. The sim runner installs it.
+- Failure reports end with the last lines each host wrote to stderr.
+- A panic in code under test is followed by the seed, step, task, host and a replay
+  hint, under any test runner.
+
+- macOS on aarch64 is tested: CI runs the suite there, and on aarch64 Linux, with the same
+  digests as x86_64 Linux. macOS on x86_64 is only compiled.
+- Fixed: a partition made while swarm weather already cut the same link was dropped, so
+  it ended with the weather. Partitions and weather are now independent. This changes
+  the swarm trace hashes of scenarios that call `partition`: seeds recorded on 0.1.0
+  may replay differently.
+
+## 0.1.0 (2026-12-16)
 
 First release, for Zig 0.17.1.
 
