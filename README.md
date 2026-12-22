@@ -174,6 +174,16 @@ installed, see "Logs"), and the app's
 `std_options` are ignored, since the root file is the test runner, not the app.
 [docs/main-entry.md](docs/main-entry.md) has the details.
 
+## A web framework tested this way
+
+[bifrost](https://github.com/aoprisan/bifrost) (an HTTP server framework in Zig) runs its
+whole server and its clients under norn in its test suite. On top of it,
+[galdr](https://github.com/aoprisan/galdr) builds norn into every app:
+`<app> sim scenario.json` runs the app's own Roc code, bifrost's server and retrying
+clients through cuts, swarm faults and server kills, with no Zig to write. `just stack` in
+galdr tests the three checkouts against each other, so run it after changing what norn
+exports.
+
 ## Why
 
 The idea is not new: FoundationDB, TigerBeetle (VOPR) and Antithesis showed that
